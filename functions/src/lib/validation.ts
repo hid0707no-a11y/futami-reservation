@@ -10,6 +10,7 @@
 
 import { isSaunaReservation } from './notifyRecipients';
 import { MAX_SLOTS_PER_RESERVATION } from '../constants';
+import { isSaunaVisit } from './saunaVisit';
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_GUESTS = 150;
@@ -216,6 +217,14 @@ export function validateReservationBody(body: any, opts: ValidationOptions): Val
   // note
   if (note && (typeof note !== 'string' || note.length > 500)) {
     return { ok: false, error: 'invalid_note' };
+  }
+
+  // サウナの利用回数（2026-12-03 運営要望）。決まった3つの値だけを通す＝この値はメール本文と
+  // 職員画面にそのまま出るので、自由な文字列を保存させない。
+  // ★「無い」は弾かない（古い画面・職員の電話受付）。必須かどうかは画面側が担保する。
+  const saunaVisit = (body || {}).saunaVisit;
+  if (saunaVisit !== undefined && saunaVisit !== null && saunaVisit !== '' && !isSaunaVisit(saunaVisit)) {
+    return { ok: false, error: 'invalid_sauna_visit' };
   }
 
   // #17 pricing.total の最低限サニティ（正の有限数・上限内）。

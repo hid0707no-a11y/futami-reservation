@@ -273,6 +273,8 @@ body {
   border-color: var(--main);
 }
 .form-input::placeholder { color: var(--text-muted); }
+/* 選択式の欄（利用回数・2026-12-03）。.form-input は appearance:none で矢印が消えるので select だけ戻す */
+select.form-input { -webkit-appearance: menulist; appearance: menulist; }
 
 /* Number stepper */
 .stepper {
@@ -1116,6 +1118,18 @@ html.embed .info-section { display: none !important; }
         <label class="form-label" for="confirm-email2"><span id="email2-label">メールアドレス（確認）</span></label>
         <input type="email" class="form-input" id="confirm-email2" placeholder="もう一度入力してください" maxlength="100">
         <div id="email-mismatch" style="color:#e94560;font-size:12px;margin-top:4px;display:none;">メールアドレスが一致しません</div>
+      </div>
+      <!-- サウナの利用回数（2026-12-03 運営要望）。サウナのプランのときだけ出す（表示は JS で切り替える）・必須。
+           ★選択肢の値と表記はサーバ側 functions/src/lib/saunaVisit.ts と揃える（tests/saunaVisit.test.ts が突合） -->
+      <div class="form-group" id="sauna-visit-group" style="display:none">
+        <label class="form-label" for="confirm-sauna-visit">利用回数 *</label>
+        <select class="form-input" id="confirm-sauna-visit">
+          <option value="">選択してください</option>
+          <option value="first">初めて</option>
+          <option value="second">2回目</option>
+          <option value="third_plus">3回目以上</option>
+        </select>
+        <div class="text-muted" style="font-size:12px;margin-top:4px">※ 当日のご説明・ご案内をスムーズにするためにお伺いしています</div>
       </div>
       <!-- 住所欄（宿泊系プランは必須・宿泊業の台帳要件＋キャンセル料請求書送付用） -->
       <div class="form-group" id="address-group">
@@ -3994,6 +4008,7 @@ function proceedToConfirm() {
   configureAddressRequirement(plan);
   // メール欄の必須/任意切替（サウナのみ必須）
   configureEmailRequirement(plan);
+  configureSaunaVisit(plan);
 
   navigate('screen-confirm');
 }
@@ -4028,6 +4043,30 @@ function configureEmailRequirement(plan) {
   if (labelEl) labelEl.textContent = required ? 'メールアドレス *' : 'メールアドレス';
   if (label2El) label2El.textContent = required ? 'メールアドレス（確認）*' : 'メールアドレス（確認）';
   if (noteEl) noteEl.style.display = required ? 'block' : 'none';
+}
+
+// サウナの利用回数（2026-12-03 運営要望）。サウナのプラン（通常・ふたみの日とも画面上は sauna_1〜4）の
+// ときだけ欄を出す。★サウナ以外へ切り替えた時は値を必ず空に戻す＝前に選んだ値が、欄の見えない
+//   別施設の予約に付いて送られるのを防ぐ（送信側でも planType を見て二重に止めている）。
+function isSaunaVisitPlan(plan) {
+  return !!(plan && plan.planType === 'sauna');
+}
+
+function configureSaunaVisit(plan) {
+  const groupEl = document.getElementById('sauna-visit-group');
+  const selEl = document.getElementById('confirm-sauna-visit');
+  if (!groupEl || !selEl) return;
+  const show = isSaunaVisitPlan(plan);
+  groupEl.style.display = show ? '' : 'none';
+  if (!show) selEl.value = '';
+}
+
+// 選ばれている利用回数（値と表記）。未選択・サウナ以外は null。
+function getSaunaVisit(plan) {
+  const selEl = document.getElementById('confirm-sauna-visit');
+  if (!selEl || !isSaunaVisitPlan(plan) || !selEl.value) return null;
+  const opt = selEl.options[selEl.selectedIndex];
+  return { value: selEl.value, label: opt ? opt.textContent : '' };
 }
 
 // zipcloud API（無料・APIキー不要）で郵便番号→住所自動補完。
@@ -4149,6 +4188,13 @@ function showReview() {
   }
   document.getElementById('email-mismatch').style.display = 'none';
 
+  // サウナは利用回数が必須（2026-12-03 運営要望）
+  const saunaVisit = getSaunaVisit(state.selectedPlan);
+  if (isSaunaVisitPlan(state.selectedPlan) && !saunaVisit) {
+    alert('利用回数を選択してください。');
+    return;
+  }
+
   // 宿泊系プランは住所必須（宿泊業の台帳記入義務）
   if (isLodgingPlan(state.selectedPlan)) {
     if (!address1) {
@@ -4171,6 +4217,7 @@ function showReview() {
   if (kana) html += '<div class="summary-row"><span class="summary-label">フリガナ</span><span class="summary-value">' + esc(kana) + '</span></div>';
   html += '<div class="summary-row"><span class="summary-label">電話番号</span><span class="summary-value">' + esc(phone) + '</span></div>';
   if (email) html += '<div class="summary-row"><span class="summary-label">メール</span><span class="summary-value">' + esc(email) + '</span></div>';
+  if (saunaVisit) html += '<div class="summary-row"><span class="summary-label">利用回数</span><span class="summary-value">' + esc(saunaVisit.label) + '</span></div>';
   if (address1 || address2 || zip) {
     var addrFull = (zip ? '〒' + zip + ' ' : '') + address1 + (address2 ? ' ' + address2 : '');
     html += '<div class="summary-row"><span class="summary-label">住所</span><span class="summary-value">' + esc(addrFull) + '</span></div>';
@@ -4355,6 +4402,9 @@ async function _submitBookingInner() {
       // guests.adult は入力欄の無いプランでも初期値1が入るので人数として使えない。
       else if (plan.planType === 'sauna') payload.guestCount = state.guests;
       if (isCamp) payload.guestCount = state.selectedCampSites.length;
+      // 2026-12-03 運営要望：サウナの利用回数（初めて／2回目／3回目以上）。サウナ以外では送らない。
+      const saunaVisitSel = getSaunaVisit(plan);
+      if (saunaVisitSel) payload.saunaVisit = saunaVisitSel.value;
       // ★冪等キーは「同じ予約の再送」にだけ効かせる（2026-09-02 修正）。
       //   ネットワーク断のときはキーを意図的に残す（#19・二重予約を防ぐ）。だがその後に
       //   お客様が戻ってプラン・日付・部屋・時間を変えて送ると、サーバは同じキーを見て
@@ -4405,6 +4455,7 @@ async function _submitBookingInner() {
           invalid_customer_email: 'メールアドレスの入力をご確認ください（100文字以内）。',
           email_required_for_sauna: '貸切サウナのご予約にはメールアドレスが必要です。ご入力のうえ、もう一度お試しください。',
           invalid_note: '備考が長すぎます（団体名を含め500文字以内）。短くしてお試しください。',
+          invalid_sauna_visit: '利用回数の選択をご確認ください。ページを再読み込みして、もう一度お選びください。',
           slot_room_mismatch: '予約枠の指定に不整合がありました。お手数ですが選び直してください。',
           invalid_roomIds: '施設の選択に不整合がありました。お手数ですが選び直してください。',
           booking_too_far: 'ご予約可能期間を超えています。日付をご確認ください。',
@@ -4513,6 +4564,9 @@ async function _submitBookingInner() {
   document.getElementById('confirm-email').value = '';
   document.getElementById('confirm-email2').value = '';
   document.getElementById('confirm-note').value = '';
+  // 利用回数は次の予約へ引き継がない（同じお客様でも、次に取るのがサウナとは限らない）
+  var saunaVisitEl = document.getElementById('confirm-sauna-visit');
+  if (saunaVisitEl) saunaVisitEl.value = '';
   document.getElementById('confirm-zip').value = '';
   document.getElementById('confirm-address1').value = '';
   document.getElementById('confirm-address2').value = '';

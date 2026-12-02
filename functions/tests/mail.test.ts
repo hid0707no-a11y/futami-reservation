@@ -304,3 +304,52 @@ describe('メール本文の人数表記', () => {
     expect(text).toContain('日程：2026-09-10\n時間：10:00〜12:00\n人数：4名\nオプション：タオル×2\n備考：初めて利用します');
   });
 });
+
+// ─────────────────────────────────────────────
+// サウナの利用回数（2026-12-03 運営要望・西田さん）
+// お客様宛の自動返信メールと管理者宛の予約受付通知メールの両方に出す。
+// ─────────────────────────────────────────────
+describe('メール本文：サウナの利用回数（2026-12-03 運営要望）', () => {
+  function visitMail(over: Record<string, any> = {}) {
+    return {
+      planName: '貸切サウナ A（10:00-12:00）', roomName: 'サンセットサウナ',
+      planId: 'sauna_1', roomIds: ['sauna'],
+      startDate: '2026-12-09', endDate: '2026-12-09',
+      customerName: '山田', customerPhone: '090-0000-0000', customerEmail: 'y@example.com',
+      note: '', reservationId: 'F-ABC123',
+      ...over,
+    } as any;
+  }
+
+  it('お客様宛の自動返信：「利用回数：初めて」が1行入る（オプションの前）', async () => {
+    const { mail, transport } = loadMail({ smtp: true, staffEmail: 'staff@example.com' });
+    await mail.sendConfirmationEmail(visitMail({
+      partyText: '人数：4名', saunaVisitText: '初めて', saunaOptionsText: 'タオル×2', note: 'よろしく',
+    }));
+    const text: string = transport.sendMail.mock.calls[0][0].text;
+    expect(text).toContain('日程：2026-12-09\n人数：4名\n利用回数：初めて\nオプション：タオル×2\n備考：よろしく');
+  });
+
+  it('管理者宛の予約受付通知：同じ表記が入る', async () => {
+    const { mail, transport } = loadMail({ smtp: true, staffEmail: 'staff@example.com' });
+    await mail.sendStaffNotification(visitMail({
+      partyText: '人数：4名', saunaVisitText: '3回目以上', saunaOptionsText: 'タオル×2',
+    }), 'new');
+    const text: string = transport.sendMail.mock.calls[0][0].text;
+    expect(text).toContain('日程：2026-12-09\n人数：4名\n利用回数：3回目以上\nオプション：タオル×2');
+  });
+
+  it('未選択（古い画面・職員の電話受付）なら行ごと出さない', async () => {
+    const { mail, transport } = loadMail({ smtp: true, staffEmail: 'staff@example.com' });
+    await mail.sendConfirmationEmail(visitMail());
+    await mail.sendStaffNotification(visitMail({ saunaVisitText: '' }), 'new');
+    expect(transport.sendMail.mock.calls[0][0].text).not.toContain('利用回数');
+    expect(transport.sendMail.mock.calls[1][0].text).not.toContain('利用回数');
+  });
+
+  it('キャンセルメールには出さない（依頼の対象は自動返信と予約受付通知の2通）', async () => {
+    const { mail, transport } = loadMail({ smtp: true, staffEmail: 'staff@example.com' });
+    await mail.sendCancellationEmail(visitMail({ saunaVisitText: '初めて' }));
+    expect(transport.sendMail.mock.calls[0][0].text).not.toContain('利用回数');
+  });
+});

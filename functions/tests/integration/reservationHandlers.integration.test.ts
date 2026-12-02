@@ -1190,3 +1190,112 @@ describe('createReservation — ふたみの日サウナの通知メールのプ
     expect(mailMockFutami.sendStaffNotification.mock.calls[0][1]).toBe('new');
   });
 });
+
+// ============================================================================
+// サウナの利用回数（2026-12-03 運営要望・西田さん・real-path）
+//
+// 予約フォームで「初めて／2回目／3回目以上」を選んでもらい、予約に保存して、
+// お客様宛の自動返信メールと管理者宛の予約受付通知メールの両方に出す。
+// ★サーバは「無い」を弾かない（古い画面・職員の電話受付）。「おかしい値」だけ弾く。
+// ============================================================================
+describe('createReservation — サウナの利用回数（2026-12-03 運営要望）', () => {
+  const visitMailMock = jest.requireMock('../../src/lib/mail') as {
+    sendConfirmationEmail: jest.Mock;
+    sendStaffNotification: jest.Mock;
+  };
+  const visitAuthMock = jest.requireMock('../../src/lib/auth') as { isVerifiedStaffRequest: jest.Mock };
+  afterEach(() => visitAuthMock.isVerifiedStaffRequest.mockImplementation(async () => false));
+
+  beforeEach(() => {
+    visitMailMock.sendConfirmationEmail.mockClear();
+    visitMailMock.sendStaffNotification.mockClear();
+  });
+
+  const visitBody = (over: any = {}) => ({
+    method: 'POST', query: {}, headers: {},
+    body: {
+      planId: 'sauna_1', roomIds: ['sauna'],
+      slots: fixedSlots('sauna', OPEN_WEDNESDAY, [10, 11]),
+      startDate: OPEN_WEDNESDAY, endDate: OPEN_WEDNESDAY, nights: 0,
+      guestCount: 4,
+      customer: { name: 'サウナ 太郎', phone: '090-1111-2222', email: 'sauna@test.example' },
+      ...over,
+    },
+  });
+  const onlyReservation = async () => {
+    const snap = await db.collection('reservations').get();
+    expect(snap.size).toBe(1);
+    return snap.docs[0].data() as any;
+  };
+
+  it('通常サウナ：選んだ値が予約に保存され、自動返信と予約受付通知の両方に同じ表記が渡る', async () => {
+    const r = await invoke(createReservation, visitBody({ saunaVisit: 'first' }));
+    expect(r.statusCode).toBe(201);
+    expect((await onlyReservation()).saunaVisit).toBe('first');
+    expect(visitMailMock.sendConfirmationEmail).toHaveBeenCalledTimes(1);
+    expect(visitMailMock.sendConfirmationEmail.mock.calls[0][0].saunaVisitText).toBe('初めて');
+    expect(visitMailMock.sendStaffNotification).toHaveBeenCalledTimes(1);
+    expect(visitMailMock.sendStaffNotification.mock.calls[0][0].saunaVisitText).toBe('初めて');
+  });
+
+  it('ふたみの日サウナ（plan_sauna_futami / sauna_share）も同じ', async () => {
+    await db.doc('config/special_days').set({ sauna_capacity_days: [OPEN_WEDNESDAY] });
+    const r = await invoke(createReservation, visitBody({
+      planId: 'plan_sauna_futami', roomIds: ['sauna_share'],
+      slots: fixedSlots('sauna_share', OPEN_WEDNESDAY, [17, 18, 19]),
+      saunaVisit: 'third_plus',
+    }));
+    expect(r.statusCode).toBe(201);
+    expect((await onlyReservation()).saunaVisit).toBe('third_plus');
+    expect(visitMailMock.sendConfirmationEmail.mock.calls[0][0].saunaVisitText).toBe('3回目以上');
+    expect(visitMailMock.sendStaffNotification.mock.calls[0][0].saunaVisitText).toBe('3回目以上');
+  });
+
+  it('利用回数が無いサウナ予約（古い画面）は従来どおり 201＝予約にもメールにも出さない', async () => {
+    const r = await invoke(createReservation, visitBody());
+    expect(r.statusCode).toBe(201);
+    expect('saunaVisit' in (await onlyReservation())).toBe(false);
+    expect(visitMailMock.sendConfirmationEmail.mock.calls[0][0].saunaVisitText).toBeUndefined();
+    expect(visitMailMock.sendStaffNotification.mock.calls[0][0].saunaVisitText).toBeUndefined();
+  });
+
+  it('決まった値以外は 400 invalid_sauna_visit（在庫も予約も作らない）', async () => {
+    const r = await invoke(createReservation, visitBody({ saunaVisit: '<script>' }));
+    expect(r.statusCode).toBe(400);
+    expect(r.body.error).toBe('invalid_sauna_visit');
+    expect((await db.collection('slots').get()).size).toBe(0);
+    expect((await db.collection('reservations').get()).size).toBe(0);
+  });
+
+  it('サウナ以外の予約に付いてきた利用回数は保存しない（メールにも出さない）', async () => {
+    const r = await invoke(createReservation, visitBody({
+      planId: 'day_27_am', roomIds: ['room_27'],
+      slots: fixedSlots('room_27', OPEN_WEDNESDAY, [8, 9, 10, 11]),
+      guestCount: undefined,
+      saunaVisit: 'second',
+    }));
+    expect(r.statusCode).toBe(201);
+    expect('saunaVisit' in (await onlyReservation())).toBe(false);
+    expect(visitMailMock.sendStaffNotification.mock.calls[0][0].saunaVisitText).toBeUndefined();
+  });
+
+  it('職員入力（電話受付）：聞けた時は保存され、未確認でも 201', async () => {
+    visitAuthMock.isVerifiedStaffRequest.mockImplementation(async () => true);
+    const withVisit = visitBody({
+      customer: { name: '電話 花子', phone: '090-3333-4444' }, pricing: null, createdBy: 'staff',
+      saunaVisit: 'second',
+    });
+    withVisit.headers = { authorization: 'Bearer staff' } as any;
+    const r1 = await invoke(createReservation, withVisit);
+    expect(r1.statusCode).toBe(201);
+    expect((await onlyReservation()).saunaVisit).toBe('second');
+
+    const noVisit = visitBody({
+      slots: fixedSlots('sauna', OPEN_WEDNESDAY, [15, 16]), planId: 'sauna_3',
+      customer: { name: '電話 次郎', phone: '090-5555-6666' }, pricing: null, createdBy: 'staff',
+    });
+    noVisit.headers = { authorization: 'Bearer staff' } as any;
+    const r2 = await invoke(createReservation, noVisit);
+    expect(r2.statusCode).toBe(201);
+  });
+});

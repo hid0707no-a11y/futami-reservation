@@ -129,6 +129,11 @@ export interface MailData {
   isFutamiDay?: boolean;
   isTennis?: boolean;
   saunaOptionsText?: string;
+  /**
+   * サウナの利用回数の人向け表記（2026-12-03 運営要望）。例: 「初めて」。
+   * 組み立ては lib/saunaVisit.ts。未選択なら空文字・undefined＝行ごと出さない。
+   */
+  saunaVisitText?: string;
   /** 時間帯の人向け表記（テニス等の時間制プラン）。例: 「08:00〜10:00、13:00〜14:00」 */
   timeText?: string;
 }
@@ -152,7 +157,7 @@ export async function sendConfirmationEmail(data: MailData): Promise<void> {
 お名前：${data.customerName}${data.customerKana ? '（' + data.customerKana + '）' : ''}
 プラン：${data.planName}
 施設：${data.roomName}
-日程：${data.startDate}${data.startDate !== data.endDate ? ' ～ ' + data.endDate : ''}${data.timeText ? '\n時間：' + data.timeText : ''}${data.partyText ? '\n' + data.partyText : ''}${data.customerAddress ? '\nご住所：' + data.customerAddress : ''}${data.saunaOptionsText ? '\nオプション：' + data.saunaOptionsText : ''}${data.note ? '\n備考：' + data.note : ''}
+日程：${data.startDate}${data.startDate !== data.endDate ? ' ～ ' + data.endDate : ''}${data.timeText ? '\n時間：' + data.timeText : ''}${data.partyText ? '\n' + data.partyText : ''}${data.customerAddress ? '\nご住所：' + data.customerAddress : ''}${data.saunaVisitText ? '\n利用回数：' + data.saunaVisitText : ''}${data.saunaOptionsText ? '\nオプション：' + data.saunaOptionsText : ''}${data.note ? '\n備考：' + data.note : ''}
 ━━━━━━━━━━━━━━━━━━
 
 ${cancelGuideText(isSaunaReservation(data))}
@@ -195,7 +200,7 @@ export async function sendStaffNotification(data: MailData, type: 'new' | 'cance
 ご住所：${data.customerAddress || 'なし'}
 プラン：${data.planName}
 施設：${data.roomName}
-日程：${data.startDate}${data.startDate !== data.endDate ? ' ～ ' + data.endDate : ''}${data.timeText ? '\n時間：' + data.timeText : ''}${data.partyText ? '\n' + data.partyText : ''}${data.saunaOptionsText ? '\nオプション：' + data.saunaOptionsText : ''}${data.note ? '\n備考：' + data.note : ''}
+日程：${data.startDate}${data.startDate !== data.endDate ? ' ～ ' + data.endDate : ''}${data.timeText ? '\n時間：' + data.timeText : ''}${data.partyText ? '\n' + data.partyText : ''}${data.saunaVisitText ? '\n利用回数：' + data.saunaVisitText : ''}${data.saunaOptionsText ? '\nオプション：' + data.saunaOptionsText : ''}${data.note ? '\n備考：' + data.note : ''}
 `;
     await transporter.sendMail({
       from: `"ふたみ予約システム" <${SMTP_USER}>`,
