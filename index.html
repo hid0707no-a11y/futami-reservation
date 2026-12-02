@@ -275,6 +275,9 @@ body {
 .form-input::placeholder { color: var(--text-muted); }
 /* 選択式の欄（利用回数・2026-12-03）。.form-input は appearance:none で矢印が消えるので select だけ戻す */
 select.form-input { -webkit-appearance: menulist; appearance: menulist; }
+/* 職員モードの帯（2026-12-03）。読めないと困る情報なので文字は --text、地は薄い黄 */
+#staff-mode-banner { margin: 8px 12px 0; padding: 10px 12px; border: 2px solid #b45309; border-radius: 8px; background: #fffbeb; color: var(--text); font-size: 14px; line-height: 1.6; font-weight: 600; }
+#staff-mode-banner small { display: block; font-weight: 400; font-size: 13px; }
 
 /* Number stepper */
 .stepper {
@@ -992,6 +995,10 @@ html.embed .info-section { display: none !important; }
     <div class="header-sub">オンライン予約</div>
   </div>
 
+  <!-- 職員モードの帯（2026-12-03 運営要望①②）。職員画面 staff_book.html の中で開いた時だけ JS が出す。
+       お客様の画面では常に非表示のまま（STAFF は null）。 -->
+  <div id="staff-mode-banner" style="display:none"></div>
+
   <!-- ========== TOP SCREEN ========== -->
   <div class="screen active" id="screen-top">
     <div class="top-hero">
@@ -1122,7 +1129,7 @@ html.embed .info-section { display: none !important; }
       <!-- サウナの利用回数（2026-12-03 運営要望）。サウナのプランのときだけ出す（表示は JS で切り替える）・必須。
            ★選択肢の値と表記はサーバ側 functions/src/lib/saunaVisit.ts と揃える（tests/saunaVisit.test.ts が突合） -->
       <div class="form-group" id="sauna-visit-group" style="display:none">
-        <label class="form-label" for="confirm-sauna-visit">利用回数 *</label>
+        <label class="form-label" for="confirm-sauna-visit" id="sauna-visit-label">利用回数 *</label>
         <select class="form-input" id="confirm-sauna-visit">
           <option value="">選択してください</option>
           <option value="first">初めて</option>
@@ -1787,6 +1794,7 @@ async function loadAvailabilityData() {
     // テニス30分スロット
     TENNIS_SLOTS.clear();
     (data.tennisSlots || []).forEach(s => TENNIS_SLOTS.add(s));
+    staffReleaseOwnSlots(); // 職員の変更モードだけ（お客様の画面では何もしない）
     DATA_LOADED = true;
     FRESH_AVAILABILITY_LOADED = true;
     if (calendarResult.status === 'fulfilled' && futamiResult.status === 'fulfilled') {
@@ -1812,15 +1820,117 @@ async function loadAvailabilityData() {
   }
 }
 
+/* ================================================================
+   職員モード（2026-12-03 運営要望・水流さん①②）
+   ----------------------------------------------------------------
+   職員画面 staff_book.html が、このページを iframe（同じオリジン）で ?staff=1 を付けて開く。
+   その時だけ：
+     ① 予約受付期間（宿泊365日／その他90日）の上限を外す（サーバは 2026-08-25 から職員を免除済み）
+     ② 送信に職員のログイン情報（Bearer）を付ける＝サーバが職員の予約として受ける
+     ③ 変更モード：既存の予約を、キャンセルせずに新しい内容へ入れ替える（/rebookReservation）
+   ★このページ自身は Firebase を読まない（#24）。ログイン情報は親ページの getAuthHeader() から借りる。
+   ★お客様の画面（iframe でない／別サイトの iframe／?staff=1 が無い）では STAFF は null のまま＝
+     下の分岐はどれも通らず、従来と1文字も変わらない動きをする。
+   ★?staff=1 を手で付けても職員にはならない：親ページが無ければ null、あっても
+     サーバが Bearer を検証する（画面の判定は見た目だけ）。
+   ================================================================ */
+const STAFF = (function () {
+  try {
+    if (!/[?&]staff=1(&|$)/.test(location.search)) return null;
+    if (window.parent === window) return null;
+    // 別オリジンの親ではここで例外になる（＝公式サイトの iframe 埋め込みは職員モードにならない）
+    if (typeof window.parent.getAuthHeader !== 'function') return null;
+    const change = window.parent.__futamiStaffChange || null;
+    return { change: (change && typeof change.id === 'string' && change.id) ? change : null };
+  } catch (e) {
+    return null;
+  }
+})();
+
+// 変更モードで、元の予約が持っている枠を「空き」として見せる（1泊ずらす・人数だけ変える、を選べるように）。
+// サーバ側も同じ扱い（自分の枠は競合に数えない）。空き情報を取り直すたびに呼ぶ。
+function staffReleaseOwnSlots() {
+  if (!STAFF || !STAFF.change || !Array.isArray(STAFF.change.slots)) return;
+  STAFF.change.slots.forEach(function (k) { OCCUPIED_SLOTS.delete(k); TENNIS_SLOTS.delete(k); });
+}
+
+function staffEsc(s) {
+  return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+
+// 「12月16日」の形（人が読む所は月日で書く）
+function staffDateJa(ds) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ds || '');
+  return m ? (Number(m[2]) + '月' + Number(m[3]) + '日') : (ds || '');
+}
+
+// 変更前の予約の中身を1行にする（帯に出す）。名前の引けないIDはそのまま出す。
+function staffChangeSummary(c) {
+  const plan = PLANS.find(function (p) { return p.id === c.planId; });
+  const planName = plan ? plan.name : (c.planId === 'plan_sauna_futami' ? '貸切サウナ（ふたみの日）' : (c.planId || ''));
+  const rooms = (Array.isArray(c.roomIds) ? c.roomIds : []).map(function (id) {
+    const r = ROOMS.find(function (x) { return x.id === id; });
+    return r ? r.name : (id === 'sauna_share' ? 'サンセットサウナ' : id);
+  }).join('・');
+  const dates = staffDateJa(c.startDate) + (c.endDate && c.endDate !== c.startDate ? '〜' + staffDateJa(c.endDate) : '');
+  return dates + '　' + planName + (rooms ? '（' + rooms + '）' : '');
+}
+
+function renderStaffBanner() {
+  const el = document.getElementById('staff-mode-banner');
+  if (!el) return;
+  if (!STAFF) { el.style.display = 'none'; return; }
+  let html;
+  if (STAFF.change) {
+    const c = STAFF.change;
+    html = '職員モード：予約の変更中（' + staffEsc(c.displayId || '') + '　' + staffEsc((c.customer && c.customer.name) || '') + ' 様）'
+      + '<small>今の内容：' + staffEsc(staffChangeSummary(c)) + '</small>'
+      + '<small>新しい施設・日時・人数を選んで確定すると、予約番号はそのままで内容が入れ替わります。元の枠は空きに戻ります。お客様へのメールは送られません。</small>';
+  } else {
+    html = '職員モード：予約受付期間の制限なしで入力できます'
+      + '<small>お客様の画面と同じ手順です。メールアドレスを入れると、お客様に予約確認メールが届きます。</small>';
+  }
+  el.innerHTML = html;
+  el.style.display = 'block';
+}
+
+// 変更モードの入り口：元の予約のお客様情報・備考を入力欄へ入れておく（入れ直させない）。
+function staffPrefillFromChange() {
+  if (!STAFF || !STAFF.change) return;
+  const c = STAFF.change.customer || {};
+  const setVal = function (id, v) { const el = document.getElementById(id); if (el) el.value = v || ''; };
+  setVal('confirm-name', c.name); setVal('confirm-kana', c.kana); setVal('confirm-phone', c.phone);
+  setVal('confirm-email', c.email); setVal('confirm-email2', c.email);
+  setVal('confirm-zip', c.zip); setVal('confirm-address1', c.address1); setVal('confirm-address2', c.address2);
+  setVal('confirm-note', STAFF.change.note);
+  // 利用回数も元の値を入れておく（サウナ以外のプランを選べば configureSaunaVisit が空に戻す）
+  setVal('confirm-sauna-visit', STAFF.change.saunaVisit);
+}
+
 // 予約送信（POST /createReservation）
 function generateIdempotencyKey() {
   return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
 }
 
 async function submitReservation(payload, idempotencyKey) {
-  const res = await fetch(API_BASE + '/createReservation', {
+  const headers = { 'Content-Type': 'application/json', 'X-Idempotency-Key': idempotencyKey || generateIdempotencyKey() };
+  let endpoint = '/createReservation';
+  if (STAFF) {
+    // ★ログインが切れたまま送ると「お客様の予約」として作られてしまう（期間制限に当たるか、
+    //   職員の免除なしで通る）。Bearer が取れなければ送らずに止める。
+    let authH = null;
+    try { authH = await window.parent.getAuthHeader(); } catch (e) { authH = null; }
+    if (!authH || !authH.Authorization) throw { code: 'staff_auth_missing' };
+    headers.Authorization = authH.Authorization;
+    payload.viaPublicForm = true;
+    if (STAFF.change) {
+      endpoint = '/rebookReservation';
+      payload.id = STAFF.change.id;
+    }
+  }
+  const res = await fetch(API_BASE + endpoint, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Idempotency-Key': idempotencyKey || generateIdempotencyKey() },
+    headers: headers,
     body: JSON.stringify(payload),
   });
   const data = await res.json();
@@ -2347,7 +2457,8 @@ function renderMonthlyCalendar() {
   const now = new Date();
   const isPrevDisabled = (year === now.getFullYear() && month === now.getMonth());
   // カテゴリ別に月送り上限を設定（宿泊12ヶ月、その他3ヶ月）
-  const fwdMonths = (fg.category === 'stay' || fg.category === 'day') ? 12 : 3;
+  // ★職員モードは上限なし（2026-12-03 運営要望①）。36ヶ月＝画面の送りボタンの実用上の止め。
+  const fwdMonths = STAFF ? 36 : ((fg.category === 'stay' || fg.category === 'day') ? 12 : 3);
   const maxDate = new Date(now.getFullYear(), now.getMonth() + fwdMonths, 1);
   const isNextDisabled = (year > maxDate.getFullYear() || (year === maxDate.getFullYear() && month >= maxDate.getMonth()));
 
@@ -4032,6 +4143,9 @@ function configureAddressRequirement(plan) {
 // ★ふたみの日のサウナは送信時に planId を plan_sauna_futami へ差し替えるが、
 //   画面で選ぶプラン自体は sauna_1〜4 のままなので、この判定でどちらも拾える。
 function isEmailRequiredPlan(plan) {
+  // ★職員モードでは必須にしない＝電話で受けたお客様はメールを持たないことがある
+  //   （サーバも職員は対象外・2026-08-16 と同じ判断）。お客様の画面では従来どおり必須。
+  if (STAFF) return false;
   return !!(plan && plan.requireEmail);
 }
 
@@ -4059,6 +4173,9 @@ function configureSaunaVisit(plan) {
   const show = isSaunaVisitPlan(plan);
   groupEl.style.display = show ? '' : 'none';
   if (!show) selEl.value = '';
+  // 職員モードでは任意（電話受付で聞けないことがある）＝必須の印 * を外す
+  const labelEl = document.getElementById('sauna-visit-label');
+  if (labelEl) labelEl.textContent = STAFF ? '利用回数（聞けた時だけ）' : '利用回数 *';
 }
 
 // 選ばれている利用回数（値と表記）。未選択・サウナ以外は null。
@@ -4190,7 +4307,8 @@ function showReview() {
 
   // サウナは利用回数が必須（2026-12-03 運営要望）
   const saunaVisit = getSaunaVisit(state.selectedPlan);
-  if (isSaunaVisitPlan(state.selectedPlan) && !saunaVisit) {
+  // ★職員モードでは任意（電話受付で聞けないことがある）。お客様の画面では必須。
+  if (!STAFF && isSaunaVisitPlan(state.selectedPlan) && !saunaVisit) {
     alert('利用回数を選択してください。');
     return;
   }
@@ -4441,6 +4559,10 @@ async function _submitBookingInner() {
         await loadAvailabilityData();
         return;
       }
+      if (e && e.code === 'staff_auth_missing') {
+        alert('職員のログインが確認できませんでした。この画面を閉じて、職員画面でログインし直してからもう一度お試しください。（予約はまだ送られていません）');
+        return;
+      }
       if (e && e.code === 'api_error') {
         // #25/#26 サーバ400（入力起因）は原因に即した案内（通信エラー誤案内を防ぐ）
         state.idempotencyKey = null;
@@ -4475,6 +4597,14 @@ async function _submitBookingInner() {
           booking_too_soon: 'サウナは開始の4時間前までのご予約となります。別の枠か別の日をお選びください。',
           futami_day_requires_shared_sauna: 'この日は「ふたみの日」です。ページを再読み込みして専用プランから予約してください。',
           client_update_required: '予約画面が更新されています。ページを再読み込みして、もう一度お選びください。',
+          // ↓ 職員モード（予約の変更）でだけ返るもの
+          unauthorized: '職員のログインが切れています。職員画面でログインし直してください。',
+          forbidden_not_staff: 'このアカウントには職員の権限がありません。',
+          not_found: '変更しようとした予約が見つかりません。職員画面で予約を確認してください。',
+          invalid_status: 'この予約はキャンセル済みのため変更できません。',
+          rebook_not_supported: 'この予約は古い形式のため、この画面では変更できません。キャンセルして取り直してください。',
+          change_too_large: '一度に変更できる規模を超えています。キャンセルして取り直すか、区画・泊数を分けて変更してください。',
+          rebook_slot_owner_mismatch: 'この予約の元の枠の記録に食い違いがあります。キャンセルして取り直してください。',
         }[code];
         alert(msg || ('入力内容をご確認ください（' + (code || '不明なエラー') + '）。'));
         // facility_closed は運営が受付を止めた後に起きる＝画面の空き情報が古い。
@@ -4534,6 +4664,23 @@ async function _submitBookingInner() {
 
   document.getElementById('done-booking-id').textContent = '予約番号: ' + bookingId;
   renderCancelGuide('done-cancel-guide', plan);
+  // 職員モード：完了を親（職員画面）へ知らせる。変更モードは1回で終える＝続けて入れる予約は新規になる。
+  if (STAFF) {
+    const wasChange = !!STAFF.change;
+    const titleEl = document.querySelector('#screen-done .done-title');
+    const descEl = document.querySelector('#screen-done .done-desc');
+    if (titleEl) titleEl.textContent = wasChange ? '予約を変更しました' : '予約を登録しました';
+    if (descEl) descEl.textContent = wasChange
+      ? '予約番号はそのままで、内容を入れ替えました。元の枠は空きに戻っています。お客様へのメールは送っていません。'
+      : (email ? 'お客様に予約確認メールを送りました。' : 'メールアドレスが無いため、お客様への確認メールは送っていません。');
+    STAFF.change = null;
+    renderStaffBanner();
+    try {
+      if (typeof window.parent.onStaffBookingDone === 'function') {
+        window.parent.onStaffBookingDone({ changed: wasChange, reservationId: bookingId });
+      }
+    } catch (e) { /* 親へ知らせられなくても、予約そのものは成立している */ }
+  }
 
   // 引用符も含む5文字エスケープ（2026-07-19 自己レビュー #5：属性文脈へ流用しても安全に）
   function esc(s) { return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
@@ -4583,7 +4730,9 @@ async function _submitBookingInner() {
 function getMaxBookingDate(category) {
   var today = new Date();
   var days;
-  if (category === 'stay' || category === 'day') {
+  if (STAFF) {
+    days = 1095; // 職員モードは受付期間の制限なし（2026-12-03 運営要望①）。3年＝月送りボタンの止めと同じ
+  } else if (category === 'stay' || category === 'day') {
     days = 365; // ふれあい宿泊・日帰り: 1年前から
   } else {
     days = 90;  // テニス・グラウンド・キャンプ・ロッジ・サウナ: 90日前から
@@ -4607,6 +4756,8 @@ document.addEventListener('DOMContentLoaded', function() {
   const searchDate = document.getElementById('search-date');
   searchDate.min = getTodayStr();
   searchDate.value = getTodayStr();
+  renderStaffBanner();        // 職員モードの時だけ帯を出す
+  staffPrefillFromChange();   // 変更モードの時だけ、元のお客様情報を入れておく
   loadAvailabilityData();
 });
 </script>

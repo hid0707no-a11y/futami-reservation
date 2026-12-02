@@ -33,6 +33,7 @@ import { isSaunaReservation } from '../lib/notifyRecipients';
 import { planLabel, futamiSaunaPlanLabel, roomLabels, formatTennisTimeRanges } from '../lib/labels';
 import { computeServerPricing } from '../lib/pricingServer';
 import { isSaunaVisit, saunaVisitLabel } from '../lib/saunaVisit';
+import { legacyTennisKeysForCanonicalSlots, alternateSaunaKeys } from '../lib/slotKeys';
 import { checkIdempotency as checkIdempotencyFs, saveIdempotencyKey as saveIdempotencyKeyFs } from '../lib/idempotency';
 
 /**
@@ -98,30 +99,6 @@ export function isTennisPayload(roomIds: unknown): boolean {
     && roomIds.every((r: unknown) => typeof r === 'string' && r.startsWith('court_'));
 }
 
-function legacyTennisKeysForCanonicalSlots(slots: string[]): string[] {
-  const keys = new Set<string>();
-  for (const slot of slots) {
-    const [roomId, date, time] = slot.split('|');
-    if (!roomId || !date || !/^\d{4}$/.test(time || '')) continue;
-    const hourPadded = time.slice(0, 2);
-    const hour = String(Number(hourPadded));
-    const minute = time.slice(2);
-    // 旧staff整数時（8/08）は1時間占有、旧colon形式は30分docとして照合する。
-    keys.add(`${roomId}|${date}|${hour}`);
-    keys.add(`${roomId}|${date}|${hourPadded}`);
-    keys.add(`${roomId}|${date}|${hour}:${minute}`);
-    keys.add(`${roomId}|${date}|${hourPadded}:${minute}`);
-  }
-  return Array.from(keys);
-}
-
-function alternateSaunaKeys(slots: string[], targetRoomId: 'sauna' | 'sauna_share'): string[] {
-  return slots.map(key => {
-    const [, date, hour] = key.split('|');
-    return `${targetRoomId}|${date}|${hour}`;
-  });
-}
-
 // 薄いラッパ：db を束ねる（互換維持）
 // isStaff=true のときだけ「予約受付期間（宿泊365日/その他90日）」を免除する（2026-08-25 要望④）。
 // 過去日の拒否（booking_in_past）は職員でも維持する＝日付の打ち間違いを静かに通さないため。
@@ -169,6 +146,14 @@ export const createReservation = onRequest(
       //   （レート制限・CORS・Origin チェックはこれより前のまま。冪等性チェックと
       //     canonicalize の順序も従来どおり「検証 → 冪等 → canonical」を維持する）
       const createdBy = await isVerifiedStaffRequest(req) ? 'staff' : 'web';
+
+      // 職員が「お客様と同じ画面」（公開画面の職員モード）から入れた予約か（2026-12-03 運営要望①）。
+      // ★createdBy は 'staff' のまま＝受付期間・サウナのメール必須・4時間前締切の免除は職員として効く。
+      //   変わるのは「入力のされ方」だけ：この画面には市民/市外・人数・オプションの入力欄があるので、
+      //   料金と人数表記は公開経路と同じ計算をする（職員画面の予約追加は入力欄が無いので従来どおり）。
+      // ★検証済み Bearer が無ければ viaPublicForm を付けても何も変わらない（申告だけでは職員にならない）。
+      const staffViaPublicForm = createdBy === 'staff' && body.viaPublicForm === true;
+      const formKind = staffViaPublicForm ? 'web' : createdBy;
 
       if (!validateAndRespond(body, res, createdBy === 'staff')) return;
       // 旧payloadで既に成立した予約の応答再取得を、canonical移行後も先に通す。
@@ -235,7 +220,7 @@ export const createReservation = onRequest(
       // 「合計金額」列に載ってしまう。0円（＝明らかに未記入）なら人が気づけるが、尤もらしい
       // 誤った金額は検知されないまま行政報告用の台帳に残る。分からない区分は埋めない方針で、
       // 従来どおり pricing: null を保存する（職員画面への市民/市外入力追加が恒久対応・別途）。
-      const pricingResult = createdBy === 'staff' ? null : computeServerPricing(canonical, {
+      const pricingResult = formKind === 'staff' ? null : computeServerPricing(canonical, {
         guests,
         isResident: customer?.isMember === true,
         declaredPricing: pricing,
@@ -314,6 +299,7 @@ export const createReservation = onRequest(
               status: 'confirmed', note: note || null,
               displayId,
               createdAt: now, createdBy, updatedAt: now, isTennis: true,
+              ...(staffViaPublicForm ? { enteredVia: 'public_form' } : {}),
             });
             slots.forEach((key: string, i: number) => {
               const parts = key.split('|');
@@ -335,7 +321,7 @@ export const createReservation = onRequest(
             // テニスは「ご利用予定人数(目安)」＝ pricing.sportGuestEstimate（職員経路は
             // serverPricing=null なので guests.adult の単純人数が採用される）。
             partyText: formatPartyText({
-              planId, roomIds, createdBy, guests,
+              planId, roomIds, createdBy: formKind, guests,
               sportGuestEstimate: serverPricing?.sportGuestEstimate,
             }) || undefined,
           };
@@ -441,6 +427,7 @@ export const createReservation = onRequest(
               status: 'confirmed', note: note || null,
               displayId,
               createdAt: now, createdBy, updatedAt: now, isFutamiDay: true,
+              ...(staffViaPublicForm ? { enteredVia: 'public_form' } : {}),
             });
             slots.forEach((key: string, i: number) => {
               const [, date, hourStr] = key.split('|');
@@ -460,7 +447,7 @@ export const createReservation = onRequest(
             customerEmail: customer.email || '', customerAddress: formatCustomerAddress(customer),
             note: note || '', reservationId: result.displayId, guestCount: seats, isFutamiDay: true,
             partyText: formatPartyText({
-              planId, roomIds: ['sauna_share'], createdBy, guests, guestCount: seats,
+              planId, roomIds: ['sauna_share'], createdBy: formKind, guests, guestCount: seats,
             }) || undefined,
             // 職員経路は serverPricing=null（区分不明のため計算しない）→ オプション表記は省略。
             saunaOptionsText: formatSaunaOptions(serverPricing?.saunaOptions) || undefined,
@@ -567,6 +554,7 @@ export const createReservation = onRequest(
           status: 'confirmed', note: note || null,
           displayId,
           createdAt: now, createdBy, updatedAt: now,
+          ...(staffViaPublicForm ? { enteredVia: 'public_form' } : {}),
         });
         slots.forEach((key: string, i: number) => {
           const [roomId, date, hourStr] = key.split('|');
@@ -593,7 +581,7 @@ export const createReservation = onRequest(
         // 目安人数、通常サウナは guestCount。入力欄が無いプラン（日帰り各室・ロッジの
         // web 予約）はデータ自体が存在しないので行ごと出さない。
         partyText: formatPartyText({
-          planId, roomIds, createdBy, guests,
+          planId, roomIds, createdBy: formKind, guests,
           isCamp,
           guestCount: saunaSeats ?? undefined,
           sportGuestEstimate: serverPricing?.sportGuestEstimate,
