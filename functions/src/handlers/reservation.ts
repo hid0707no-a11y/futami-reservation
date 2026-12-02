@@ -442,7 +442,11 @@ export const cancelReservation = onRequest(
           partyText: formatPartyText({
             planId: cancelledData.planId,
             roomIds: cancelledData.roomIds,
-            createdBy: cancelledData.createdBy,
+            // ★職員が公開画面（職員モード）から入れた予約は、人数の持ち方が公開経路と同じ
+            //   （入力欄の無いプランも guests.adult=1 が入る）。createdBy='staff' のまま渡すと
+            //   「職員入力＝合計人数」の規則に入り、作成時のメールに無かった「人数：1名」が
+            //   キャンセルメールにだけ出る（2026-12-03 レビュー指摘）。作成時と同じ見方で組む。
+            createdBy: cancelledData.enteredVia === 'public_form' ? 'web' : cancelledData.createdBy,
             isCamp: cancelledData.isCamp,
             guests: cancelledData.guests,
             guestCount: cancelledData.guestCount,

@@ -1851,7 +1851,22 @@ const STAFF = (function () {
 // サーバ側も同じ扱い（自分の枠は競合に数えない）。空き情報を取り直すたびに呼ぶ。
 function staffReleaseOwnSlots() {
   if (!STAFF || !STAFF.change || !Array.isArray(STAFF.change.slots)) return;
-  STAFF.change.slots.forEach(function (k) { OCCUPIED_SLOTS.delete(k); TENNIS_SLOTS.delete(k); });
+  STAFF.change.slots.forEach(function (k) {
+    OCCUPIED_SLOTS.delete(k); TENNIS_SLOTS.delete(k);
+    // 旧形式のテニス枠（court|日付|8 ／ 8:30 など）は、空き照会が HHMM の30分枠に展開して返す。
+    // 同じ形に直して外す（しないと、自分の枠なのに埋まって見えて同じ時間を選べない）。
+    const parts = String(k).split('|');
+    if (parts.length !== 3 || !/^court_/.test(parts[0])) return;
+    const whole = /^(\d{1,2})$/.exec(parts[2]);
+    const colon = /^(\d{1,2}):(\d{2})$/.exec(parts[2]);
+    if (whole) {
+      const hh = String(Number(whole[1])).padStart(2, '0');
+      TENNIS_SLOTS.delete(parts[0] + '|' + parts[1] + '|' + hh + '00');
+      TENNIS_SLOTS.delete(parts[0] + '|' + parts[1] + '|' + hh + '30');
+    } else if (colon) {
+      TENNIS_SLOTS.delete(parts[0] + '|' + parts[1] + '|' + String(Number(colon[1])).padStart(2, '0') + colon[2]);
+    }
+  });
 }
 
 function staffEsc(s) {
@@ -1885,7 +1900,8 @@ function renderStaffBanner() {
     const c = STAFF.change;
     html = '職員モード：予約の変更中（' + staffEsc(c.displayId || '') + '　' + staffEsc((c.customer && c.customer.name) || '') + ' 様）'
       + '<small>今の内容：' + staffEsc(staffChangeSummary(c)) + '</small>'
-      + '<small>新しい施設・日時・人数を選んで確定すると、予約番号はそのままで内容が入れ替わります。元の枠は空きに戻ります。お客様へのメールは送られません。</small>';
+      + '<small>新しい施設・日時・人数を選んで確定すると、予約番号はそのままで内容が入れ替わります。元の枠は空きに戻ります。お客様へのメールは送られません。</small>'
+      + '<small>※ 人数・オプション・市民／市外は引き継がれません。この画面で選んだ内容で保存されます（料金もその内容で計算し直します）。</small>';
   } else {
     html = '職員モード：予約受付期間の制限なしで入力できます'
       + '<small>お客様の画面と同じ手順です。メールアドレスを入れると、お客様に予約確認メールが届きます。</small>';
@@ -1903,6 +1919,11 @@ function staffPrefillFromChange() {
   setVal('confirm-email', c.email); setVal('confirm-email2', c.email);
   setVal('confirm-zip', c.zip); setVal('confirm-address1', c.address1); setVal('confirm-address2', c.address2);
   setVal('confirm-note', STAFF.change.note);
+  // 市民／市外：元の予約でお客様（または職員モード）が選んでいた時だけ引き継ぐ。
+  // ★引き継がないと画面の初期値（市民）で上書きされ、市外のお客様の日付を動かしただけで
+  //   料金と台帳の市民区分が「市民」に変わる（2026-12-03 レビュー指摘）。
+  //   職員画面の予約追加で入れた予約は区分が未確認（false 固定）なので、初期値のままにして画面で選んでもらう。
+  if (STAFF.change.residentKnown === true) state.isResident = (c.isMember === true);
   // 利用回数も元の値を入れておく（サウナ以外のプランを選べば configureSaunaVisit が空に戻す）
   setVal('confirm-sauna-visit', STAFF.change.saunaVisit);
 }
@@ -4658,9 +4679,13 @@ async function _submitBookingInner() {
     createdAt: new Date().toISOString(),
   };
 
-  const bookings = JSON.parse(localStorage.getItem('futami_bookings') || '[]');
-  bookings.push(booking);
-  localStorage.setItem('futami_bookings', JSON.stringify(bookings));
+  // ★職員モードでは端末に控えを残さない＝職員の端末に、入力した全てのお客様の氏名・連絡先が
+  //   期限なく溜まるのを避ける（お客様の画面は従来どおり自分の端末に控えを残す）。
+  if (!STAFF) {
+    const bookings = JSON.parse(localStorage.getItem('futami_bookings') || '[]');
+    bookings.push(booking);
+    localStorage.setItem('futami_bookings', JSON.stringify(bookings));
+  }
 
   document.getElementById('done-booking-id').textContent = '予約番号: ' + bookingId;
   renderCancelGuide('done-cancel-guide', plan);

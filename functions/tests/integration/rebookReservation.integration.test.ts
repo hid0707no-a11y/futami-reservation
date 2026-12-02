@@ -450,3 +450,60 @@ describe('rebookReservation — 料金と利用回数の持ち越し', () => {
     expect('guestCount' in doc).toBe(false);
   });
 });
+
+// ============================================================================
+// 2026-12-03 レビュー指摘：職員モードで入れた予約は、人数の持ち方が公開経路と同じ。
+// createdBy='staff' のままキャンセルメールを組むと、作成時に無かった「人数：1名」が出る。
+// ============================================================================
+describe('職員モードで入れた・入れ替えた予約のキャンセルメール（人数表記が作成時と同じ）', () => {
+  const dayRoom = (date: string, over: any = {}) => ({
+    planId: 'day_27_am', roomIds: ['room_27'], slots: fixed('room_27', date, [8, 9, 10, 11]),
+    startDate: date, endDate: date, nights: 0, customer: CUSTOMER,
+    guests: { adult: 1, elementary: 0, child: 0 }, // 公開画面は入力欄の無いプランでも adult=1 を送る
+    ...over,
+  });
+
+  it('新規（職員モード）：作成メールにもキャンセルメールにも「人数：1名」を出さない', async () => {
+    authMock.isVerifiedStaffRequest.mockImplementation(async () => true);
+    const r = await invoke(createReservation, post(dayRoom(WED, { viaPublicForm: true }), { authorization: 'Bearer staff' }));
+    expect(r.statusCode).toBe(201);
+    expect(mailMock.sendStaffNotification.mock.calls[0][0].partyText).toBeUndefined();
+
+    const c = await invoke(cancelReservation, post({ id: r.body.internalId }));
+    expect(c.statusCode).toBe(200);
+    expect(mailMock.sendCancellationEmail.mock.calls[0][0].partyText).toBeUndefined();
+  });
+
+  it('従来の職員画面の予約追加（合計人数を入れる経路）は今までどおり「人数：3名」', async () => {
+    authMock.isVerifiedStaffRequest.mockImplementation(async () => true);
+    const r = await invoke(createReservation, post(
+      dayRoom(WED, { guests: { adult: 3, elementary: 0, child: 0 }, pricing: null, createdBy: 'staff' }),
+      { authorization: 'Bearer staff' }));
+    expect(r.statusCode).toBe(201);
+    const c = await invoke(cancelReservation, post({ id: r.body.internalId }));
+    expect(c.statusCode).toBe(200);
+    expect(mailMock.sendCancellationEmail.mock.calls[0][0].partyText).toBe('人数：3名');
+  });
+
+  it('入れ替え：職員画面の予約追加で入れた予約を職員モードで変更すると、以後は公開経路と同じ見方になる', async () => {
+    authMock.isVerifiedStaffRequest.mockImplementation(async () => true);
+    const r = await invoke(createReservation, post(
+      dayRoom(WED, { guests: { adult: 3, elementary: 0, child: 0 }, pricing: null, createdBy: 'staff' }),
+      { authorization: 'Bearer staff' }));
+    const id = r.body.internalId;
+    expect((await rebook(id, dayRoom(THU, { viaPublicForm: true }))).statusCode).toBe(200);
+    expect(await getRes(id)).toMatchObject({ createdBy: 'staff', enteredVia: 'public_form' });
+
+    const c = await invoke(cancelReservation, post({ id }));
+    expect(c.statusCode).toBe(200);
+    expect(mailMock.sendCancellationEmail.mock.calls[0][0].partyText).toBeUndefined();
+  });
+
+  it('入れ替え：職員モード以外の入力で変更した時は印を消す', async () => {
+    authMock.isVerifiedStaffRequest.mockImplementation(async () => true);
+    const r = await invoke(createReservation, post(dayRoom(WED, { viaPublicForm: true }), { authorization: 'Bearer staff' }));
+    const id = r.body.internalId;
+    expect((await rebook(id, dayRoom(THU))).statusCode).toBe(200);
+    expect('enteredVia' in (await getRes(id))).toBe(false);
+  });
+});

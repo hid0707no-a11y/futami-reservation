@@ -253,6 +253,8 @@ export const rebookReservation = onRequest(
           saunaVisit: saunaVisit ?? del,
           pricing: serverPricing,
           pricingMismatch: pricingMismatch ?? del,
+          // 人数（guests）の持ち方がどちらの画面の形かを残す＝キャンセルメールの人数表記がこれを見る。
+          enteredVia: body.viaPublicForm === true ? 'public_form' : del,
           note: note || null,
           updatedAt: now,
           rebookedAt: now,

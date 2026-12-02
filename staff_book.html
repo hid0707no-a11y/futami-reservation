@@ -106,7 +106,11 @@ async function initStaffBook() {
         customer: {
           name: c.name || '', kana: c.kana || '', phone: c.phone || '', email: c.email || '',
           zip: c.zip || '', address1: c.address1 || '', address2: c.address2 || '',
+          isMember: c.isMember === true,
         },
+        // 市民／市外を実際に選んで入れた予約か（お客様の画面・職員モード）。職員画面の予約追加は
+        // 区分の入力欄が無く false 固定＝未確認なので、引き継がずに画面で選んでもらう。
+        residentKnown: typeof c.isMember === 'boolean' && (r.createdBy !== 'staff' || r.enteredVia === 'public_form'),
         note: r.note || '',
         saunaVisit: r.saunaVisit || '',
       };
