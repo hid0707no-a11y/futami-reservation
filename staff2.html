@@ -14,7 +14,7 @@
 <!-- 月俯瞰のセル表記（IN/泊/OUT・日）純粋関数。2026-08-16 運営要望①②。
      ★HTMLとJSは別々にキャッシュされるので ?v= を必ず上げる（2026-08-02 の教訓）。
      読めていない場合は render() が従来の数字表示へフォールバックする。 -->
-<script src="assets/js/ledger.js?v=20260825"></script>
+<script src="assets/js/ledger.js?v=20261203"></script>
 <style>
 :root {
   --navy: #1e3a8a;
@@ -190,6 +190,17 @@ body {
    ★印刷用ブロックは背景が薄色（#fca5a5 等）で濃い文字が正しいので、そちらの
    !important 指定はそのまま効かせる＝紙は白文字にしない。 */
 .cell-many .mark, .cell-full .mark { color: #fff; }
+/* マスの予約者名（2026-12-03 運営要望）。紙の名簿と同じく、マスを見れば誰の予約か分かるようにする。
+   ★マスの幅は全角4文字ぶんしか無い＝出すのは姓（先頭4文字まで）。フルネームはマスを押した一覧と title に出す。
+   ★はみ出した分は切る（折り返すと行の高さがばらつき、31日ぶんを目で追えなくなる）。 */
+.cell-stack { display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 2px 0; max-width: 100%; }
+.cell-names { display: flex; flex-direction: column; align-items: center; line-height: 1; max-width: 100%; overflow: hidden; }
+.cell-names .nm { font-size: 10px; line-height: 1.2; letter-spacing: -0.04em; white-space: nowrap; overflow: hidden; max-width: 100%; color: #111827; font-weight: 600; }
+.cell-names .nm .pf { font-size: 9px; font-weight: 700; color: #9d174d; margin-right: 1px; }
+.cell-many .nm, .cell-full .nm, .cell-many .nm .pf, .cell-full .nm .pf { color: #fff; }
+body.names-off .cell-names { display: none; }
+body:not(.names-off) .count-when-names-off { display: none; }
+.header .name-toggle { background: #ede9fe; color: #5b21b6; }
 /* その日は朝に出るだけ＝新しい宿泊は受けられる。空きにも満室にも見せない薄さにする */
 .cell-out-only { background: #ecfdf5; cursor: pointer; }
 /* 施設ごとの停止（facilityClosed）。色は既存トークン（#fef2f2 / #e94560）だけを使い、
@@ -342,6 +353,10 @@ body {
     padding: 0 0 4px !important;
     border-bottom: 2px solid #000;
   }
+  /* ★2026-12-03：見出し（画面名と年月）を1行に並べる＝キャンプを区画ごとの行にして行が7つ増えた分、
+     表に使える高さを取り戻す（2行のままだと A4 1枚に収まらず2枚目に流れた）。 */
+  .header { display: flex !important; align-items: baseline !important; gap: 14px !important; }
+  .screen-only { display: none !important; }
   .header-title { font-size: 13px !important; margin: 0 !important; color: #000 !important; }
   .header-row { display: block !important; }
   .header .month-label {
@@ -358,12 +373,33 @@ body {
 
   /* ★表：1ページ幅に収める（table-layout:fixed + width:100%）*/
   /* ★スキャンでは紙の下半分が空。小さくする必要はなく、むしろ大きくして読みやすくする */
-  .month-table { font-size: 10px !important; width: 100% !important; table-layout: fixed !important; }
+  /* ★2026-12-03「印刷すると下にだいぶ余白がある」：表に高さを持たせ、余った分を施設の行へ配る。
+     高さと倍率は render() が行ごとの中身から決めて --print-table-h / --print-zoom に入れる
+     （計算は assets/js/ledger.js の ledgerPrintFit）。余る月は紙の下まで広げ、予約が多くて
+     収まらない月は表だけ縮めて1枚に収める。thead と建物の見出し行は高さを固定し、
+     施設の行だけ高さ指定なし＝余りはそこへ行く。
+     ★ここの文字の大きさ・行の高さを変えたら ledger.js の PRINT_LAYOUT を測り直す。 */
+  .month-table {
+    font-size: 10px !important; table-layout: fixed !important;
+    height: var(--print-table-h, auto) !important;
+    zoom: var(--print-zoom, 1);
+    /* ★幅は 100% のまま。今の Chrome・Edge の zoom は「%」を縮めないので、これで紙の幅いっぱいになる。
+       100% を倍率で割ると（calc(100% / zoom)）表が紙より広くなり、右端の日付が切れる
+       （2026-12-03 実物の PDF で 26日以降が切れた。画面上の印刷再現では気づけない）。 */
+    width: 100% !important;
+  }
   .month-table th, .month-table td {
-    height: 24px !important;
     padding: 0 !important;
     border: 1px solid #555 !important;   /* ★罫線を濃く */
   }
+  .month-table thead th { height: 26px !important; }
+  .month-table .building-row td { height: 16px !important; }
+  .month-table tbody tr:not(.building-row) td { height: auto !important; }
+  .month-table tbody tr:not(.building-row) td.room-name { height: 22px !important; }   /* 施設の行の最低の高さ */
+  /* 予約者名。紙では白文字を使わない方針どおり、どの背景でも黒 */
+  .month-table .cell-stack { padding: 1px 0 !important; }
+  .month-table .cell-names .nm { font-size: 7.5px !important; line-height: 1.15 !important; letter-spacing: -0.05em !important; color: #000 !important; font-weight: 600 !important; }
+  .month-table .cell-names .nm .pf { font-size: 7px !important; color: #000 !important; font-weight: 700 !important; }
   .month-table .cell-count { font-size: 11px !important; font-weight: 700 !important; }
 
   /* ★IN / 泊 / out / 日（2026-08-16）。A4横31日で1マス約8mm＝「out」3文字が入る幅がある。
@@ -448,6 +484,7 @@ body {
     <button onclick="changeMonth(1)">▶</button>
     <button class="today-btn" onclick="goToday()">今月</button>
     <button class="print-btn" onclick="window.print()" title="この月の台帳をそのまま印刷します">🖨 印刷</button>
+    <button class="name-toggle" id="nameToggleBtn" onclick="toggleLedgerNames()" title="マスに予約者名（姓）を出す・出さないを切り替えます。印刷にも同じ状態で出ます">👤 氏名：表示中</button>
     <a href="staff.html" class="back-btn">📋 詳細</a>
     <a href="staff_book.html" class="back-btn" style="background:#dbeafe;color:#1d4ed8">📝 予約画面で入力</a>
     <a href="staff_tennis.html" class="back-btn" style="background:#fef3c7;color:#b45309">🎾 テニス</a>
@@ -474,6 +511,7 @@ body {
   <div class="legend-item"><div class="legend-box" style="background:#ecfdf5"></div><span style="font-weight:600;color:#6b7280">out</span>この日の朝に退室（夕方から泊まれる）</div>
   <div class="legend-item"><span style="font-weight:700;color:#9a3412">日</span>日帰り利用</div>
   <div class="legend-item"><div class="legend-box" style="background:#fef3c7"></div>★ふたみの日</div>
+  <div class="legend-item" id="legendNames"><span style="font-weight:600;color:#111827">氏名</span>お名前の先頭4文字（サウナは枠 A〜D 付き<span class="screen-only">・全員分はマスを押す</span>）</div>
   <div class="legend-item"><div class="legend-box" style="background:#fef2f2"></div>停 終日停止</div>
   <div class="legend-item"><div class="legend-box" style="background:repeating-linear-gradient(45deg,#fef2f2 0 4px,#fff 4px 8px)"></div>停 一部停止</div>
 </div>
@@ -522,8 +560,21 @@ const ROOMS = [
   { id: 'midori', name: 'みどりの広場', building: 'スポーツ施設', category: 'sport', ledger: 'count' },
   // サウナ
   { id: 'sauna', name: 'サンセットサウナ', building: 'サウナ', category: 'sauna', ledger: 'count' },
-  // アウトドア（キャンプ場は8区画を1行に集約・ロッジは宿泊と日帰りの両方が入る）
-  { id: 'camp', name: 'キャンプ場', building: 'アウトドア', category: 'outdoor', ledger: 'marks' },
+  // アウトドア（ロッジは宿泊と日帰りの両方が入る）
+  // ★キャンプ場は区画ごとに1行（2026-12-03 運営要望「キャンプ場やロッジは区画毎に予約者が明記されるように」。
+  //   8月26日にも「キャンプ区画①〜⑧の予約状況を月俯瞰に」と依頼が来ていた）。それまでは8区画を1行に集約していた。
+  //   複数区画を取った予約は、取った区画の行それぞれに出る。
+  { id: 'camp_1', name: 'キャンプ区画①', building: 'アウトドア', category: 'outdoor', ledger: 'marks' },
+  { id: 'camp_2', name: 'キャンプ区画②', building: 'アウトドア', category: 'outdoor', ledger: 'marks' },
+  { id: 'camp_3', name: 'キャンプ区画③', building: 'アウトドア', category: 'outdoor', ledger: 'marks' },
+  { id: 'camp_4', name: 'キャンプ区画④', building: 'アウトドア', category: 'outdoor', ledger: 'marks' },
+  { id: 'camp_5', name: 'キャンプ区画⑤', building: 'アウトドア', category: 'outdoor', ledger: 'marks' },
+  { id: 'camp_6', name: 'キャンプ区画⑥', building: 'アウトドア', category: 'outdoor', ledger: 'marks' },
+  { id: 'camp_7', name: 'キャンプ区画⑦', building: 'アウトドア', category: 'outdoor', ledger: 'marks' },
+  { id: 'camp_8', name: 'キャンプ区画⑧', building: 'アウトドア', category: 'outdoor', ledger: 'marks' },
+  // 区画を持たない古い予約（2026-04-27 以前の共有枠方式・roomId が 'camp'）の行。
+  // その月に1件でもある時だけ出す（legacyOnly）＝ふだんの表には出ない。行を無くすと古い月の予約が表から消える。
+  { id: 'camp', name: 'キャンプ場（区画なし）', building: 'アウトドア', category: 'outdoor', ledger: 'marks', legacyOnly: true },
   { id: 'lodge_a', name: 'ロッジA', building: 'アウトドア', category: 'outdoor', ledger: 'marks' },
   { id: 'lodge_b', name: 'ロッジB', building: 'アウトドア', category: 'outdoor', ledger: 'marks' },
 ];
@@ -585,15 +636,14 @@ const FACILITY_LABELS = (function () {
 
 // facilityClosed 側の roomId → 月俯瞰の行（上の ROOMS の id）。
 //  - sauna_share は sauna と同じ物理サウナ（サーバ businessDays.ts の連動ルールと同じ思想）
-//  - キャンプは停止指定が区画単位（camp_1〜camp_8）だが、表は「キャンプ場」1行に集約されている
+//  - キャンプは区画（camp_1〜camp_8）ごとに行がある（2026-12-03〜・それまでは「キャンプ場」1行に集約していた）
 //  - テニス（court_*）はこの表に行が無い＝どの行にも対応しない（staff_tennis.html 側の管轄）
 function facilityRowId(roomId) {
   if (roomId === 'sauna_share') return 'sauna';
-  if (/^camp_\d+$/.test(roomId)) return 'camp';
   return roomId;
 }
 // 行が代表している施設の数。全部止まって初めて「終日停止」と表示するために使う
-// （キャンプ場は8区画あるので、1区画だけ止めても行ごと閉じたことにはしない）。
+// （今は1行＝1施設なのでどの行も 1。複数施設を1行にまとめる行を作った時のために残してある）。
 const ROW_FACILITY_COUNT = (function () {
   const count = {};
   FACILITY_STOP_GROUPS.forEach(g => g.rooms.forEach(r => {
@@ -619,6 +669,10 @@ let currentMonth = (function(){
   return { year: d.getFullYear(), month: d.getMonth() + 1 };
 })();
 let currentCategory = 'all';
+// マスの予約者名を出すか（既定は出す・端末ごとに覚える）。切り替えは toggleLedgerNames()
+const LEDGER_NAMES_KEY = 'futami_ledger_names';
+let LEDGER_NAMES_OFF = false;
+try { LEDGER_NAMES_OFF = localStorage.getItem(LEDGER_NAMES_KEY) === '0'; } catch (e) { LEDGER_NAMES_OFF = false; }
 let RESERVATIONS = []; // listReservations API レスポンス
 let FUTAMI_DAYS = new Set(); // ふたみの日リスト
 let LAST_SYNC = null;
@@ -749,11 +803,11 @@ function buildOccupancyMap() {
     for (const k of r.slots) {
       const parts = k.split('|');
       if (parts.length !== 3) continue;
-      // 予約の roomId → 表の行。写像は facilityRowId が正本（sauna_share→sauna / camp_1〜8→camp）。
-      // ★2026-08-16 修正：ここが sauna_share だけの変換だったため、区画IDで slot を持つ
-      //   キャンプ（camp_1〜camp_8）がどの行にも結びつかず、「キャンプ場」行は予約が
-      //   何件入っていても常に空白だった。2026-04-28 にキャンプを共有枠から8区画へ移行
-      //   した際の追随漏れ（停止表示の側だけ facilityRowId で集約済みだった）。
+      // 予約の roomId → 表の行。写像は facilityRowId が正本（sauna_share→sauna）。
+      // ★2026-12-03〜：キャンプは区画（camp_1〜camp_8）がそのまま行になる。
+      //   それまでは「キャンプ場」1行へ集約していた（2026-08-16 に、区画IDの slot が
+      //   どの行にも結びつかず空白になる不具合を直した経緯がある＝ROOMS の id と
+      //   slot の roomId が食い違うと、予約が入っていても表は空白になる）。
       const roomId = facilityRowId(parts[0]);
       const date = parts[1];
       datesAndRooms.add(roomId + '|' + date);
@@ -815,18 +869,64 @@ function ledgerCellTitle(marks) {
   return parts.join(' / ');
 }
 
+// ===== マスの予約者名（2026-12-03 運営要望）=====
+// 短くする決まり・並び順は assets/js/ledger.js（純粋関数・Jest対象）。ここは枠の印と描画だけ。
+// ★古い ledger.js を掴んだ再訪ユーザーでは関数が無い＝名前を出さず、従来の表示のまま。
+function isLedgerNamesReady() {
+  return typeof NisshoLedger === 'object' && NisshoLedger !== null
+    && typeof NisshoLedger.ledgerNameLines === 'function';
+}
+
+// サウナの枠の印（A〜D）。枠の時間は SAUNA_TIME_SLOTS が正本＝ここで時間を持たない。
+// ふたみの日（plan_sauna_futami）は planId に枠が無いので、その日の最初の時刻から決める。
+function saunaSlotLetter(r, ds) {
+  if (!r || !Array.isArray(r.slots)) return '';
+  let first = 99;
+  for (const k of r.slots) {
+    const p = String(k).split('|');
+    if (p.length !== 3 || p[1] !== ds) continue;
+    const h = parseInt(p[2], 10);
+    if (!isNaN(h) && h < first) first = h;
+  }
+  const slot = SAUNA_TIME_SLOTS.find(x => x.hours.indexOf(first) !== -1);
+  return slot ? slot.label.charAt(0) : '';
+}
+
+// 返り値 { html, title }。出す名前が無ければ html は ''。
+function buildCellNames(room, reservations, ds) {
+  const none = { html: '', title: '', count: 0, prefixed: false };
+  if (LEDGER_NAMES_OFF || !isLedgerNamesReady() || reservations.length === 0) return none;
+  const lines = NisshoLedger.ledgerNameLines(reservations, ds, {
+    maxUnits: 4,
+    prefixOf: room.id === 'sauna' ? saunaSlotLetter : undefined,
+  });
+  if (lines.length === 0) return none;
+  const html = '<span class="cell-names">'
+    + lines.map(l => '<span class="nm">'
+        + (l.prefix ? '<span class="pf">' + escapeHtml(l.prefix) + '</span>' : '')
+        + escapeHtml(l.text) + '</span>').join('')
+    + '</span>';
+  const title = lines.map(l => (l.prefix ? l.prefix + ' ' : '') + (l.full || '？')).join('、');
+  return { html, title, count: lines.length, prefixed: lines.some(l => !!l.prefix) };
+}
+
 function buildCellContent(room, reservations, ds) {
   const count = reservations.length;
+  const names = buildCellNames(room, reservations, ds);
   // 宿泊が入らない行（研修室・厨房・みどり・サウナ）と、ledger.js を読めていない場合は従来表示
   if (room.ledger !== 'marks' || !isLedgerLibReady()) {
     let levelClass = 'cell-empty';
     if (count === 1) levelClass = 'cell-some';
     else if (count > 1 && count <= 3) levelClass = 'cell-many';
     else if (count > 3) levelClass = 'cell-full';
+    // 名前を出している間は件数の数字を隠す（名前の行数がそのまま件数）。氏名を非表示にすると数字に戻る。
+    const countHtml = count > 0
+      ? `<span class="cell-count${names.html ? ' count-when-names-off' : ''}">${count}</span>` : '';
     return {
       levelClass,
-      label: count > 0 ? `<span class="cell-count">${count}</span>` : '',
-      title: '',
+      label: names.html ? '<span class="cell-stack">' + countHtml + names.html + '</span>' : countHtml,
+      title: names.title,
+      print: { marks: names.count ? 0 : (count > 0 ? 1 : 0), names: names.count, prefixed: names.prefixed },
     };
   }
   const marks = NisshoLedger.ledgerCellMarks(reservations, ds);
@@ -844,11 +944,16 @@ function buildCellContent(room, reservations, ds) {
     rowCapacity,
     rowCapacity > 1 ? NisshoLedger.ledgerActiveUnits(reservations, ds) : undefined
   );
-  const label = lines.length === 0 ? ''
+  const marksHtml = lines.length === 0 ? ''
     : '<span class="cell-marks' + (lines.length >= 3 ? ' tight' : '') + '">'
       + lines.map(l => '<span class="mark mark-' + l.kind + '">' + escapeHtml(l.text) + '</span>').join('')
       + '</span>';
-  return { levelClass: LEDGER_LEVEL_CLASS[level] || 'cell-empty', label, title: ledgerCellTitle(marks) };
+  const label = names.html ? '<span class="cell-stack">' + marksHtml + names.html + '</span>' : marksHtml;
+  const title = [ledgerCellTitle(marks), names.title].filter(Boolean).join(' ｜ ');
+  return {
+    levelClass: LEDGER_LEVEL_CLASS[level] || 'cell-empty', label, title,
+    print: { marks: lines.length, names: names.count, prefixed: names.prefixed },
+  };
 }
 
 function render() {
@@ -877,7 +982,9 @@ function render() {
   // ボディ
   const occMap = buildOccupancyMap();
   const stopMap = buildFacilityStopCellMap(CAL_SETTINGS.facilityClosed || []);
-  const rooms = filteredRooms();
+  const monthPrefix = dateStr(year, month, 1).slice(0, 8);
+  const rooms = filteredRooms().filter(r => !r.legacyOnly
+    || Object.keys(occMap[r.id] || {}).some(d => d.indexOf(monthPrefix) === 0));
   // building 別にグループ化
   const byBuilding = {};
   for (const r of rooms) {
@@ -886,9 +993,11 @@ function render() {
   }
 
   html += '<tbody>';
+  const printRowHeights = [];
   for (const [building, list] of Object.entries(byBuilding)) {
     html += `<tr class="building-row"><td colspan="${days + 1}">${building}</td></tr>`;
     for (const room of list) {
+      const printCells = [];
       html += `<tr><td class="room-name">${room.name}</td>`;
       for (let d = 1; d <= days; d++) {
         const ds = dateStr(year, month, d);
@@ -908,17 +1017,53 @@ function render() {
           cellClass = (stopState === 'all' ? 'cell-stop' : 'cell-stop-part') + (count > 0 ? ' has-res' : '');
           titleAttr = stopState === 'all' ? ' title="施設停止（終日）"' : ' title="施設停止（一部の時間・区画のみ）"';
           label = `<span class="cell-count">停${count > 0 ? count : ''}</span>`;
+          printCells.push({ marks: 1, names: 0 });
+        } else if (content.print) {
+          printCells.push(content.print);
         }
         const onclick = count > 0 ? ` onclick="showCellDetail('${room.id}','${ds}','${room.name.replace(/'/g, '')}')"` : '';
         html += `<td class="${cellClass}"${titleAttr}${onclick}>${label}</td>`;
       }
       html += '</tr>';
+      printRowHeights.push(typeof NisshoLedger === 'object' && NisshoLedger && typeof NisshoLedger.ledgerPrintRowHeight === 'function'
+        ? NisshoLedger.ledgerPrintRowHeight(printCells) : 22);
     }
   }
   html += '</tbody>';
 
-  document.getElementById('monthTable').innerHTML = html;
+  const table = document.getElementById('monthTable');
+  table.innerHTML = html;
+  // 印刷の時の表の高さと倍率（@media print の --print-table-h / --print-zoom）。
+  // 余る月は紙の下まで広げ、収まらない月は表だけ縮めて A4横1枚に収める。計算は ledger.js。
+  // 古い ledger.js を掴んでいる時は何も指定しない＝従来どおりの印刷（2枚目に流れることはある）。
+  const buildingCount = Object.keys(byBuilding).length;
+  if (typeof NisshoLedger === 'object' && NisshoLedger && typeof NisshoLedger.ledgerPrintFit === 'function') {
+    const fit = NisshoLedger.ledgerPrintFit(printRowHeights, buildingCount);
+    table.style.setProperty('--print-zoom', String(fit.zoom));
+    if (fit.tableHeightPx > 0) table.style.setProperty('--print-table-h', fit.tableHeightPx + 'px');
+    else table.style.removeProperty('--print-table-h');
+  } else {
+    table.style.removeProperty('--print-zoom');
+    table.style.removeProperty('--print-table-h');
+  }
 }
+
+// ===== 氏名の表示切り替え =====
+// 既定は表示。受付の画面をお客様に見られる場面などで隠せるようにする（端末ごとに覚える）。
+function applyLedgerNamesState() {
+  document.body.classList.toggle('names-off', LEDGER_NAMES_OFF);
+  const btn = document.getElementById('nameToggleBtn');
+  if (btn) btn.textContent = LEDGER_NAMES_OFF ? '👤 氏名：非表示' : '👤 氏名：表示中';
+  const legend = document.getElementById('legendNames');
+  if (legend) legend.style.display = LEDGER_NAMES_OFF ? 'none' : '';
+}
+function toggleLedgerNames() {
+  LEDGER_NAMES_OFF = !LEDGER_NAMES_OFF;
+  try { localStorage.setItem(LEDGER_NAMES_KEY, LEDGER_NAMES_OFF ? '0' : '1'); } catch (e) { /* 覚えられないだけ */ }
+  applyLedgerNamesState();
+  render();   // 名前の有無で印刷の高さの見積もりが変わる
+}
+applyLedgerNamesState();
 
 // ===== セルクリック → 詳細ポップアップ =====
 function showCellDetail(roomId, ds, roomName) {

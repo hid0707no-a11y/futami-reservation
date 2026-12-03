@@ -234,7 +234,177 @@
     return 'some';
   }
 
+  // ─────────────────────────────────────────
+  // マスに出す予約者名（2026-12-03 運営要望・10月16日③）
+  // ─────────────────────────────────────────
+  //
+  // 紙の名簿と同じく、マスを見れば「誰の予約か」が分かるようにする。
+  // ★マスは A4横31日で幅 約8mm（全角4文字ぶん）。フルネームは入らないので、
+  //   お名前の最初のかたまり（姓）を全角4文字ぶんまで出す。全員ぶんのフルネームは
+  //   マスを押した時の一覧と、マウスを載せた時の説明に出す（画面側の仕事）。
+  // ★法人格（株式会社 など）が先頭にあると4文字がそれで埋まるので、先頭の法人格だけ外す。
+
+  var NAME_LEADING_CORP = /^(株式会社|有限会社|合同会社|合資会社|一般社団法人|公益社団法人|一般財団法人|公益財団法人|社会福祉法人|医療法人|学校法人|特定非営利活動法人|NPO法人|（株）|\(株\)|㈱|（有）|\(有\)|㈲)[\s　]*/;
+
+  // 半角（英数字・半角カナ）は 0.5、それ以外は 1 として幅を数える
+  function nameCharUnits(ch) {
+    return /[ -~｡-ﾟ]/.test(ch) ? 0.5 : 1;
+  }
+
+  /**
+   * マスに出す短い名前。
+   * maxUnits … 全角で何文字ぶんまで出すか（省略時 4）。
+   * 名前が無い・文字列でない時は ''（呼び出し側が「？」などに置き換える）。
+   */
+  function ledgerShortName(name, maxUnits) {
+    if (typeof name !== 'string') return '';
+    var s = name.replace(/[\s　]+/g, ' ').replace(/^ | $/g, '');
+    if (!s) return '';
+    var stripped = s.replace(NAME_LEADING_CORP, '');
+    if (stripped) s = stripped;               // 法人格だけの名前はそのまま使う
+    var first = s.split(' ')[0] || s;
+    var limit = (typeof maxUnits === 'number' && maxUnits > 0) ? maxUnits : 4;
+    var chars = Array.from(first);
+    var out = '';
+    var used = 0;
+    for (var i = 0; i < chars.length; i++) {
+      var u = nameCharUnits(chars[i]);
+      if (used + u > limit) break;
+      out += chars[i];
+      used += u;
+    }
+    return out;
+  }
+
+  // その日のいちばん早い時刻（並べ替え用）。その日に slot が無ければ 99。
+  function firstHourOnDate(reservation, date) {
+    var slots = (reservation && Array.isArray(reservation.slots)) ? reservation.slots : [];
+    var min = 99;
+    for (var i = 0; i < slots.length; i++) {
+      var p = String(slots[i]).split('|');
+      if (p.length !== 3 || p[1] !== date) continue;
+      var h = parseInt(p[2], 10);
+      if (!isNaN(h) && h < min) min = h;
+    }
+    return min;
+  }
+
+  /**
+   * マス1つぶんの名前の行。
+   *
+   * 返り値: [{ kind: 'in'|'mid'|'day'|'other', prefix: 'A', text: '山田', full: '山田 太郎' }, ...]
+   *
+   * ★朝に出るだけの予約（out）は名前を出さない＝前の日のマスに名前があり、
+   *   同じマスに「これから入る組」の名前と並ぶと、どちらが今夜の客か読み違える。
+   * ★並びはその日の時刻順（サウナの A→D、研修室の午前→夜間）。
+   *
+   * options.maxUnits … 全角で何文字ぶんまで（既定 4）
+   * options.prefixOf … (reservation, date) => 'A' のような枠の印を返す関数（サウナ用・任意）。
+   *                     印がある行は、その1文字ぶん名前を短くする。
+   */
+  function ledgerNameLines(reservations, date, options) {
+    var opts = options || {};
+    var limit = (typeof opts.maxUnits === 'number' && opts.maxUnits > 0) ? opts.maxUnits : 4;
+    var list = Array.isArray(reservations) ? reservations : [];
+    var rows = [];
+    for (var i = 0; i < list.length; i++) {
+      var r = list[i];
+      var kind = reservationRoleOnDate(r, date);
+      if (kind === 'out') continue;
+      var full = (r && r.customer && typeof r.customer.name === 'string') ? r.customer.name : '';
+      var prefix = '';
+      if (typeof opts.prefixOf === 'function') {
+        var p = opts.prefixOf(r, date);
+        if (typeof p === 'string') prefix = p;
+      }
+      var text = ledgerShortName(full, prefix ? Math.max(1, limit - 1) : limit);
+      rows.push({
+        kind: kind,
+        prefix: prefix,
+        text: text || '？',
+        full: full.replace(/[\s　]+/g, ' ').replace(/^ | $/g, ''),
+        _hour: firstHourOnDate(r, date),
+        _i: i,
+      });
+    }
+    rows.sort(function (a, b) { return (a._hour - b._hour) || (a._i - b._i); });
+    for (var j = 0; j < rows.length; j++) { delete rows[j]._hour; delete rows[j]._i; }
+    return rows;
+  }
+
+  // ─────────────────────────────────────────
+  // 印刷：A4横1枚に収め、余った高さは行へ配る（2026-12-03「印刷すると下にだいぶ余白がある」）
+  // ─────────────────────────────────────────
+  //
+  // 紙の高さは決まっているので、表の高さを「行ごとの中身の行数」から見積もり、
+  //   ・余る月 … 表を紙の下まで広げる（余りは施設の行へ配られる）
+  //   ・足りない月 … 表だけを縮める（2枚目に流さない。名簿は1枚で見渡せることに意味がある）
+  // を決める。数字は staff2.html の @media print と対（2026-12-03 に印刷の状態で実測）。
+  // ★@media print の文字の大きさ・行の高さを変えたら、ここの数字も測り直す。
+  var PRINT_LAYOUT = {
+    pageHeight: 733,     // A4横・余白8mm の中身 194mm（96dpi）
+    headHeight: 51,      // 見出し 29 ＋ 凡例1行 22
+    slack: 22,           // 凡例が2行に折れる環境（文字の幅が広い端末）のための余り
+    theadHeight: 38.5,   // 日付の行（日・曜日・休 の3段）
+    buildingHeight: 20.5,
+    rowMin: 22,          // 施設の行の最低の高さ
+    rowFillMax: 46,      // 行を広げる時の上限（約12mm）。カテゴリで絞った数行を紙いっぱいに伸ばさない
+    markLine: 10.7,      // IN / 泊 / out / 日 の1行
+    markLineTight: 8.2,  // 3行以上の時
+    nameLine: 8.7,       // 名前の1行
+    nameLinePrefixed: 9.7, // 枠の印（A〜D）付きの名前の1行
+    cellPad: 3,          // マスの上下の余白＋罫線
+    minZoom: 0.6,
+  };
+
+  /**
+   * 行1つの印刷時の高さ（px）。cells = [{ marks: 2, names: 1, prefixed: false }, ...]
+   * その行のマスのうち、いちばん背の高いマスで決まる。
+   */
+  function ledgerPrintRowHeight(cells) {
+    var L = PRINT_LAYOUT;
+    var max = L.rowMin;
+    var list = Array.isArray(cells) ? cells : [];
+    for (var i = 0; i < list.length; i++) {
+      var c = list[i] || {};
+      var marks = c.marks > 0 ? c.marks : 0;
+      var names = c.names > 0 ? c.names : 0;
+      if (!marks && !names) continue;
+      var h = L.cellPad
+        + marks * (marks >= 3 ? L.markLineTight : L.markLine)
+        + names * (c.prefixed ? L.nameLinePrefixed : L.nameLine);
+      if (h > max) max = h;
+    }
+    return max;
+  }
+
+  /**
+   * 表を紙1枚に合わせる。返り値 { zoom, tableHeightPx }
+   *   zoom … 1 ならそのまま。1未満なら表をその倍率に縮める。
+   *   tableHeightPx … 0 なら高さ指定なし。正の数ならその高さまで表を広げる。
+   */
+  function ledgerPrintFit(rowHeights, buildingCount) {
+    var L = PRINT_LAYOUT;
+    var rows = Array.isArray(rowHeights) ? rowHeights : [];
+    var sum = 0;
+    for (var i = 0; i < rows.length; i++) sum += (rows[i] > 0 ? rows[i] : L.rowMin);
+    var fixed = L.theadHeight + (buildingCount > 0 ? buildingCount : 0) * L.buildingHeight + 1;
+    var natural = fixed + sum;
+    var avail = L.pageHeight - L.headHeight - L.slack;
+    if (natural > avail) {
+      var z = Math.floor((avail / natural) * 1000) / 1000;
+      return { zoom: Math.max(L.minZoom, z), tableHeightPx: 0 };
+    }
+    var cap = fixed + rows.length * L.rowFillMax;
+    return { zoom: 1, tableHeightPx: Math.round(Math.max(natural, Math.min(avail, cap))) };
+  }
+
   return {
+    PRINT_LAYOUT: PRINT_LAYOUT,
+    ledgerPrintRowHeight: ledgerPrintRowHeight,
+    ledgerPrintFit: ledgerPrintFit,
+    ledgerShortName: ledgerShortName,
+    ledgerNameLines: ledgerNameLines,
     STAY_PLAN_IDS: STAY_PLAN_IDS,
     DAY_PLAN_IDS: DAY_PLAN_IDS,
     isStayPlan: isStayPlan,
