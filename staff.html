@@ -640,6 +640,8 @@ td.block-start-td + td.block-mid { border-left: none; }
     <button class="today-btn" onclick="goToday()">今日</button>
     <button onclick="changeDate(1)" aria-label="翌日">▶</button>
     <a href="staff2.html" class="today-btn" style="text-decoration:none;background:#fef3c7;color:#b45309">📅 月表示</a>
+    <!-- 2026-12-03 運営要望①：お客様と同じ予約画面を、職員として（受付期間の制限なしで）使う -->
+    <a href="staff_book.html" class="today-btn" style="text-decoration:none;background:#dbeafe;color:#1d4ed8">📝 予約画面で入力</a>
     <a href="staff_tennis.html" class="today-btn" style="text-decoration:none;background:#fef3c7;color:#b45309">🎾 テニス</a>
     <button onclick="doLogout()" class="today-btn" style="background:#fef2f2;color:#dc2626;margin-left:auto;font-size:12px">ログアウト</button>
   </div>
@@ -1644,6 +1646,12 @@ function showDetail(resId) {
   const _editId = res._origId || res.id;
   html += `<button class="checkin-btn" style="background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe;margin-top:8px" onclick="openEditModal('${_editId}')">\u5185\u5BB9\u3092\u4FEE\u6B63\uFF08\u5099\u8003\u30FB\u304A\u5BA2\u69D8\u60C5\u5831\uFF09</button>`;
 
+  // === 日時・施設・プランの変更（2026-12-03 運営要望②）===
+  // キャンセルして入れ直す代わりに、予約番号をそのままにして中身を入れ替える。
+  // お客様と同じ予約画面（職員モード）で新しい内容を選ぶ＝連泊・複数区画・オプションも同じ手順で直せる。
+  // ★URL に載せるのは予約の内部ID（英数字）だけ。氏名などは載せない。
+  html += `<button class="checkin-btn" style="background:#fefce8;color:#854d0e;border:1px solid #fde047;margin-top:8px" onclick="location.href='staff_book.html?change=${encodeURIComponent(_editId)}'">日時・施設・プランを変更（予約番号はそのまま）</button>`;
+
   // === キャンプ区画変更ボタン（キャンプ予約のみ） ===
   const _origCampId = res._origId || res.id;
   if (res.isCamp) {
@@ -1757,7 +1765,7 @@ function openEditModal(resId) {
   let html = '<div class="modal-title">予約内容の修正</div>';
   html += '<div style="font-size:0.8rem;color:#666;margin-bottom:12px;line-height:1.6">'
     + '日時・プラン・部屋はここでは変更できません。'
-    + '日程を変える場合はキャンセルしてから取り直してください。'
+    + '日時・施設・プランを変える場合は、予約の詳細の「日時・施設・プランを変更」を使ってください。'
     + '</div>';
   html += '<div class="form-group"><label>お名前</label><input type="text" id="editName" maxlength="50" value="' + escapeHtml(b.name) + '"></div>';
   html += '<div class="form-group"><label>フリガナ</label><input type="text" id="editKana" maxlength="50" value="' + escapeHtml(b.kana) + '"></div>';
@@ -2060,6 +2068,14 @@ async function loadAuditLog(resId) {
         const beforeLbl = (lg.before.roomIds || []).map(idToLabel).join('・');
         const afterLbl = (lg.after.roomIds || []).map(idToLabel).join('・');
         html += '<div style="color:#1f2937">区画変更：<strong>' + beforeLbl + '</strong> → <strong>' + afterLbl + '</strong></div>';
+      } else if (lg.action === 'rebook' && lg.before && lg.after) {
+        // 日時・施設・プランの入れ替え（2026-12-03）。プラン名が引けない時はIDのまま出す。
+        const rbLabel = (x) => {
+          const pl = PLANS.find(p => p.id === x.planId);
+          const dates = (x.startDate || '') + (x.endDate && x.endDate !== x.startDate ? '〜' + x.endDate : '');
+          return dates + ' ' + (pl ? pl.name : (x.planId === 'plan_sauna_futami' ? '貸切サウナ（ふたみの日）' : (x.planId || '')));
+        };
+        html += '<div style="color:#1f2937">日時・施設・プランの変更：<strong>' + escapeHtml(rbLabel(lg.before)) + '</strong> → <strong>' + escapeHtml(rbLabel(lg.after)) + '</strong></div>';
       } else {
         html += '<div style="color:#1f2937">' + escapeHtml(lg.action || '') + '</div>';
       }

@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#1e3a8a">
+<meta name="robots" content="noindex">
+<title>ふたみ予約 職員の予約入力・変更</title>
+<!--
+  職員が「お客様と同じ予約画面」を、職員として使うための入れ物（2026-12-03 運営要望・水流さん①②）。
+    ① 予約受付期間の制限なしで予約を入れる（連泊・複数区画・オプションも公開画面と同じ手順）
+    ② 既存の予約を、キャンセルせずに新しい内容へ入れ替える（?change=<予約ID>）
+  仕組み：このページが職員ログイン（auth-bootstrap.js）を持ち、公開画面 index.html?staff=1 を
+  同じオリジンの iframe で開く。index.html は Firebase を読まず、親（このページ）の getAuthHeader() を借りる。
+  ★CSP の frame-src に 'self' を足している（他の職員画面には無い）＝ index.html を枠内に出すため。
+-->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://www.gstatic.com https://apis.google.com; style-src 'self' 'unsafe-inline'; connect-src 'self' https://asia-northeast1-futami-yoyaku-492607.cloudfunctions.net https://*.googleapis.com https://*.firebaseapp.com; img-src 'self' data:; font-src 'self'; frame-src 'self' https://*.firebaseapp.com;">
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-auth-compat.js"></script>
+<script src="assets/js/auth-bootstrap.js?v=20260825" data-load-fn="initStaffBook"></script>
+<style>
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; font-family: -apple-system, BlinkMacSystemFont, "Hiragino Kaku Gothic ProN", "Yu Gothic", Meiryo, sans-serif; color: #111827; background: #f3f4f6; }
+.header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; background: #1e3a8a; color: #fff; }
+.header-title { font-size: 16px; font-weight: 700; margin-right: auto; }
+.header a, .header button { font-size: 14px; font-weight: 700; padding: 6px 10px; border-radius: 6px; border: 0; background: #fef3c7; color: #92400e; text-decoration: none; cursor: pointer; }
+#bookMessage { display: none; margin: 16px 12px; padding: 14px; border: 2px solid #b91c1c; border-radius: 8px; background: #fff; font-size: 15px; line-height: 1.7; font-weight: 600; }
+#bookDone { display: none; margin: 8px 12px 0; padding: 10px 12px; border: 2px solid #047857; border-radius: 8px; background: #ecfdf5; font-size: 15px; font-weight: 700; }
+#bookDone a { color: #065f46; }
+#bookFrame { display: block; width: 100%; border: 0; background: #fff; }
+</style>
+</head>
+<body>
+<div id="login-overlay" style="position:fixed;top:0;left:0;width:100%;height:100%;background:#1e3a8a;z-index:99999;display:none;align-items:center;justify-content:center;">
+  <div style="background:#fff;border-radius:12px;padding:32px;width:320px;text-align:center;">
+    <h2 style="color:#1e3a8a;margin-bottom:16px;font-size:18px;">ふたみ予約 職員の予約入力</h2>
+    <p style="font-size:13px;color:#666;margin-bottom:16px;">スタッフログイン</p>
+    <input id="login-email" type="email" placeholder="メールアドレス" style="width:100%;padding:10px;margin-bottom:8px;border:1px solid #ccc;border-radius:6px;font-size:14px;">
+    <input id="login-pass" type="password" placeholder="パスワード" style="width:100%;padding:10px;margin-bottom:12px;border:1px solid #ccc;border-radius:6px;font-size:14px;" onkeydown="if(event.key==='Enter')doLogin()">
+    <button onclick="doLogin()" style="width:100%;padding:10px;background:#1e3a8a;color:#fff;border:none;border-radius:6px;font-size:14px;font-weight:700;cursor:pointer;">ログイン</button>
+    <p id="login-error" style="color:#e94560;font-size:12px;margin-top:8px;min-height:16px;"></p>
+  </div>
+</div>
+
+<header class="header" id="bookHeader">
+  <div class="header-title" id="bookTitle">📝 予約画面で入力（職員）</div>
+  <a href="staff.html">📋 詳細</a>
+  <a href="staff2.html">📅 月表示</a>
+  <a href="staff_tennis.html">🎾 テニス</a>
+  <button onclick="doLogout()">ログアウト</button>
+</header>
+<div id="bookDone"></div>
+<div id="bookMessage"></div>
+<iframe id="bookFrame" title="予約画面（職員モード）"></iframe>
+
+<script>
+// 変更する予約の中身。iframe の中の index.html が window.parent.__futamiStaffChange として読む。
+// ★お客様の氏名・連絡先は、このタブのメモリの中（同じオリジンの親子）でしか受け渡さない。
+//   URL には予約の内部ID（英数字）だけを載せる。
+var __futamiStaffChange = null;
+
+function showBookMessage(text) {
+  var el = document.getElementById('bookMessage');
+  el.textContent = text;
+  el.style.display = 'block';
+}
+
+function fitFrame() {
+  var frame = document.getElementById('bookFrame');
+  var top = frame.getBoundingClientRect().top;
+  frame.style.height = Math.max(320, window.innerHeight - top) + 'px';
+}
+window.addEventListener('resize', fitFrame);
+
+// auth-bootstrap.js がログイン確認のあとに呼ぶ（data-load-fn）。
+async function initStaffBook() {
+  var m = location.search.match(/[?&]change=([A-Za-z0-9_-]{1,100})(&|$)/);
+  var changeId = m ? m[1] : null;
+  if (location.search.indexOf('change=') >= 0 && !changeId) {
+    showBookMessage('変更する予約の指定が正しくありません。職員画面の予約の詳細から「日時・施設・プランを変更」を押してください。');
+    return;
+  }
+  if (changeId) {
+    document.getElementById('bookTitle').textContent = '✏️ 予約の変更（職員）';
+    try {
+      var res = await fetch(API_BASE + '/listReservations?t=' + Date.now(), { headers: await getAuthHeader() });
+      if (!res.ok) throw new Error('listReservations ' + res.status);
+      var data = await res.json();
+      var list = (data && Array.isArray(data.reservations)) ? data.reservations : [];
+      var r = list.find(function (x) { return x && x.id === changeId; });
+      if (!r) {
+        showBookMessage('変更しようとした予約が見つかりません。職員画面で予約を確認してください。');
+        return;
+      }
+      if (r.status !== 'confirmed') {
+        showBookMessage('この予約はキャンセル済みのため変更できません。');
+        return;
+      }
+      var c = r.customer || {};
+      __futamiStaffChange = {
+        id: r.id,
+        displayId: r.displayId || ('F-' + String(r.id).substring(0, 6).toUpperCase()),
+        planId: r.planId || '', roomIds: Array.isArray(r.roomIds) ? r.roomIds : [],
+        startDate: r.startDate || '', endDate: r.endDate || '',
+        slots: Array.isArray(r.slots) ? r.slots : [],
+        customer: {
+          name: c.name || '', kana: c.kana || '', phone: c.phone || '', email: c.email || '',
+          zip: c.zip || '', address1: c.address1 || '', address2: c.address2 || '',
+          isMember: c.isMember === true,
+        },
+        // 市民／市外を実際に選んで入れた予約か（お客様の画面・職員モード）。職員画面の予約追加は
+        // 区分の入力欄が無く false 固定＝未確認なので、引き継がずに画面で選んでもらう。
+        residentKnown: typeof c.isMember === 'boolean' && (r.createdBy !== 'staff' || r.enteredVia === 'public_form'),
+        note: r.note || '',
+        saunaVisit: r.saunaVisit || '',
+      };
+    } catch (e) {
+      console.error('[staff_book] load failed', e);
+      showBookMessage('予約の読み込みに失敗しました。通信環境を確認して、この画面を開き直してください。');
+      return;
+    }
+  }
+  var frame = document.getElementById('bookFrame');
+  frame.src = 'index.html?staff=1';
+  fitFrame();
+}
+
+// iframe の中の予約画面が、登録・変更の完了を知らせてくる。
+function onStaffBookingDone(info) {
+  var el = document.getElementById('bookDone');
+  if (info && info.changed) {
+    // 変更は1回で終わり。開き直した時に同じ予約をもう一度変更モードにしないよう、URL から指定を外す。
+    __futamiStaffChange = null;
+    try { history.replaceState(null, '', 'staff_book.html'); } catch (e) {}
+    document.getElementById('bookTitle').textContent = '📝 予約画面で入力（職員）';
+    el.innerHTML = '予約を変更しました。　<a href="staff.html">職員画面へ戻る</a>';
+    el.style.display = 'block';
+    fitFrame();
+  }
+}
+</script>
+</body>
+</html>
