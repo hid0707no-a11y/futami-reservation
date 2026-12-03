@@ -32,6 +32,7 @@ import { isSaunaLeadTimeClosed, slotHoursOnDate } from '../lib/bookingCutoff';
 import { isSaunaReservation } from '../lib/notifyRecipients';
 import { planLabel, futamiSaunaPlanLabel, roomLabels, formatTennisTimeRanges } from '../lib/labels';
 import { computeServerPricing } from '../lib/pricingServer';
+import { isSaunaVisit, saunaVisitLabel } from '../lib/saunaVisit';
 import { checkIdempotency as checkIdempotencyFs, saveIdempotencyKey as saveIdempotencyKeyFs } from '../lib/idempotency';
 
 /**
@@ -214,6 +215,14 @@ export const createReservation = onRequest(
           return;
         }
       }
+
+      // サウナの利用回数（2026-12-03 運営要望）。サウナ予約（通常・ふたみの日）のときだけ保存する。
+      // 値は validateReservationBody が3種に絞り済み。未選択（古い画面・職員の電話受付）は null＝
+      // 予約docにもメールにも出さない。判定は canonical 化後の planId/roomIds で行う。
+      const saunaVisit = isSaunaReservation({ planId, roomIds }) && isSaunaVisit(body.saunaVisit)
+        ? body.saunaVisit
+        : null;
+      const saunaVisitText = saunaVisitLabel(saunaVisit) || undefined;
 
       // #17 料金はサーバが canonical plan/slots と選択事実（市民区分・照明・オプション）から
       // 権威的に再計算し、この serverPricing だけを保存する。クライアント申告の pricing.total は
@@ -425,6 +434,7 @@ export const createReservation = onRequest(
             tx.set(resRef, {
               planId, roomIds: ['sauna_share'], slots, startDate, endDate, nights: 0,
               customer, guests: guests || null, guestCount: seats,
+              ...(saunaVisit ? { saunaVisit } : {}),
               pricing: serverPricing,
               ...(pricingMismatch ? { pricingMismatch } : {}),
               payment: { method: 'onsite', status: 'unpaid' },
@@ -454,6 +464,7 @@ export const createReservation = onRequest(
             }) || undefined,
             // 職員経路は serverPricing=null（区分不明のため計算しない）→ オプション表記は省略。
             saunaOptionsText: formatSaunaOptions(serverPricing?.saunaOptions) || undefined,
+            saunaVisitText,
           };
           // #7 メール送信は応答前に await
           await Promise.allSettled([
@@ -549,6 +560,7 @@ export const createReservation = onRequest(
           customer, guests: guests || null,
           ...(isCamp ? { guestCount: roomIds.length, isCamp: true } : {}),
           ...(saunaSeats !== null ? { guestCount: saunaSeats } : {}),
+          ...(saunaVisit ? { saunaVisit } : {}),
           pricing: serverPricing,
           ...(pricingMismatch ? { pricingMismatch } : {}),
           payment: { method: 'onsite', status: 'unpaid' },
@@ -588,6 +600,7 @@ export const createReservation = onRequest(
         }) || undefined,
         // 職員経路は serverPricing=null（区分不明のため計算しない）→ オプション表記は省略。
         saunaOptionsText: formatSaunaOptions(serverPricing?.saunaOptions) || undefined,
+        saunaVisitText,
       };
       // #7 メール送信は応答前に await
       await Promise.allSettled([

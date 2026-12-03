@@ -726,6 +726,17 @@ td.block-start-td + td.block-mid { border-left: none; }
     <label>電話番号</label>
     <input type="tel" id="addPhone" placeholder="090-xxxx-xxxx">
   </div>
+  <!-- サウナの利用回数（2026-12-03 運営要望）。施設がサウナのときだけ出す。電話受付では聞けないことがあるため任意。
+       ★選択肢の値と表記は functions/src/lib/saunaVisit.ts と揃える（tests/saunaVisit.test.ts が突合） -->
+  <div class="form-group" id="addSaunaVisitGroup" style="display:none">
+    <label>利用回数（サウナ・聞けた時だけ）</label>
+    <select id="addSaunaVisit">
+      <option value="">未確認</option>
+      <option value="first">初めて</option>
+      <option value="second">2回目</option>
+      <option value="third_plus">3回目以上</option>
+    </select>
+  </div>
   <div class="form-group">
     <label>住所（宿泊系は記入推奨：台帳記入＋キャンセル料請求書送付用）</label>
     <div style="display:flex;gap:6px;align-items:stretch;margin-bottom:6px">
@@ -1004,6 +1015,9 @@ function formatTennisTimeRanges(values) {
 }
 
 // API レスポンスの予約 → staff用形式に変換（複数部屋なら複数レコード）
+// サウナの利用回数の表記（2026-12-03 運営要望）。正本は functions/src/lib/saunaVisit.ts。
+const SAUNA_VISIT_LABELS = { first: '初めて', second: '2回目', third_plus: '3回目以上' };
+
 function convertApiReservation(r) {
   // 該当プランの定義からチェックイン時刻を取得（slots[0]＝チェックイン時刻）
   const normalizedPlanId = r.planId === 'tennis' ? 'tennis_full' : r.planId;
@@ -1086,6 +1100,8 @@ function convertApiReservation(r) {
       planId: normalizedPlanId,
       name: (r.customer && r.customer.name) || '',
       kana: (r.customer && r.customer.kana) || '', // 2026-08-25 要望⑩
+      // サウナの利用回数（2026-12-03 運営要望）。決まった3つの値以外は「無し」として扱う。
+      saunaVisit: Object.prototype.hasOwnProperty.call(SAUNA_VISIT_LABELS, r.saunaVisit) ? r.saunaVisit : '',
       phone: (r.customer && r.customer.phone) || '',
       email: (r.customer && r.customer.email) || '',
       zip: (r.customer && r.customer.zip) || '',
@@ -1602,6 +1618,7 @@ function showDetail(resId) {
     <div class="detail-row"><span class="label">\u96FB\u8A71\u756A\u53F7</span><span class="value"><a href="tel:${escapeHtml(res.phone)}" style="color:var(--navy)">${escapeHtml(res.phone)}</a></span></div>
     <div class="detail-row"><span class="label">\u4F4F\u6240</span><span class="value">${addrFull ? escapeHtml(addrFull) : '\u2014'}</span></div>
     <div class="detail-row"><span class="label">\u30E1\u30FC\u30EB</span><span class="value">${res.email ? escapeHtml(res.email) : '\u2014'}</span></div>
+    ${res.saunaVisit ? `<div class="detail-row"><span class="label">利用回数</span><span class="value">${escapeHtml(SAUNA_VISIT_LABELS[res.saunaVisit] || '')}</span></div>` : ''}
     <div class="detail-row"><span class="label">\u30D7\u30E9\u30F3</span><span class="value">${plan ? plan.badge + ' ' + plan.name : '-'}</span></div>
     <div class="detail-row"><span class="label">\u6642\u9593</span><span class="value">${slotsText || '-'}</span></div>
     ${res.isCamp ? `
@@ -2108,6 +2125,7 @@ function openAddForm() {
   document.getElementById('addAddress2').value = '';
   document.getElementById('addCount').value = '1';
   document.getElementById('addNote').value = '';
+  document.getElementById('addSaunaVisit').value = '';
   var zs = document.getElementById('addZipStatus');
   if (zs) { zs.style.display = 'none'; zs.textContent = ''; }
 
@@ -2117,6 +2135,12 @@ function openAddForm() {
 
 function onRoomChange() {
   const roomId = document.getElementById('addRoom').value;
+  // 利用回数の欄はサウナのときだけ出す。別の施設へ切り替えたら値も空に戻す（2026-12-03）
+  const saunaVisitGroup = document.getElementById('addSaunaVisitGroup');
+  if (saunaVisitGroup) {
+    saunaVisitGroup.style.display = roomId === 'sauna' ? '' : 'none';
+    if (roomId !== 'sauna') document.getElementById('addSaunaVisit').value = '';
+  }
   const ds = document.getElementById('addDate').value;
   const plans = getPlansForRoom(roomId);
   const allRes = loadReservations();
@@ -2455,6 +2479,8 @@ async function submitReservation() {
     customer: { name, kana, phone, zip, address1, address2, isMember: false },
     guests: { adult: guests, elementary: 0, child: 0 },
     guestCount: isFutamiSauna ? guests : undefined,
+    // サウナの利用回数（任意）。未確認のままなら送らない＝サーバは「無し」として保存しない。
+    saunaVisit: (isSaunaPlan && document.getElementById('addSaunaVisit').value) || undefined,
     pricing: null,
     note,
     createdBy: 'staff',
