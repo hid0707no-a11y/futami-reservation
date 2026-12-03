@@ -265,3 +265,235 @@ describe('プラン分類がサーバ側カタログと食い違っていない�
     }
   });
 });
+
+// ─────────────────────────────────────────────────────────────
+// 予約者名（2026-12-03 運営要望「月俯瞰のそれぞれの施設に予約者名を表記させたい」）
+// ─────────────────────────────────────────────────────────────
+
+describe('予約者名 — マスに出す短い名前', () => {
+  const short = (name: unknown, max?: number): string => Ledger.ledgerShortName(name, max);
+
+  it('姓と名の間が空いていれば姓だけ', () => {
+    expect(short('山田 太郎')).toBe('山田');
+    expect(short('長谷川　太郎')).toBe('長谷川');   // 全角の空白
+    expect(short('  田中   花子 ')).toBe('田中');   // 前後・連続の空白
+  });
+
+  it('空白の無い長い名前は全角4文字ぶんで切る', () => {
+    expect(short('愛媛大学サイクリング部')).toBe('愛媛大学');
+    expect(short('長宗我部元親')).toBe('長宗我部');
+  });
+
+  it('法人格は外す（どの団体も「株式会社」になって見分けが付かなくなるため）', () => {
+    expect(short('株式会社日昇')).toBe('日昇');
+    expect(short('（株）伊予観光')).toBe('伊予観光');
+    expect(short('一般社団法人 双海まちづくり協議会')).toBe('双海まち');
+  });
+
+  it('法人格しか書かれていない名前は消さずにそのまま切る', () => {
+    expect(short('株式会社')).toBe('株式会社');
+  });
+
+  it('半角（英数字・半角カナ）は2文字で全角1文字ぶん', () => {
+    expect(short('ﾔﾏﾀﾞ ﾀﾛｳ')).toBe('ﾔﾏﾀﾞ');
+    expect(short('Yamadataro Ichiro')).toBe('Yamadata');
+    expect(short('Smith John')).toBe('Smith');
+  });
+
+  it('文字数の上限を変えられる', () => {
+    expect(short('愛媛大学サイクリング部', 3)).toBe('愛媛大');
+    expect(short('愛媛大学サイクリング部', 0)).toBe('愛媛大学');   // 0 や負の数は既定の4
+  });
+
+  it('名前が無い・文字列でない時は空（落ちない）', () => {
+    expect(short('')).toBe('');
+    expect(short('   ')).toBe('');
+    expect(short(undefined)).toBe('');
+    expect(short(null)).toBe('');
+    expect(short(12345)).toBe('');
+  });
+});
+
+describe('予約者名 — マス1つぶんの名前の行', () => {
+  const named = (planId: string, startDate: string, endDate: string, name: any, slots?: string[]) =>
+    ({ planId, startDate, endDate, slots: slots || [], customer: { name } });
+  const names = (list: any[], date: string, options?: any) => Ledger.ledgerNameLines(list, date, options);
+
+  it('泊まる日（IN・連泊中）には名前が出る', () => {
+    const r = named('stay_6', '2026-12-05', '2026-12-07', '山田 太郎');
+    expect(names([r], '2026-12-05')).toEqual([{ kind: 'in', prefix: '', text: '山田', full: '山田 太郎' }]);
+    expect(names([r], '2026-12-06')).toEqual([{ kind: 'mid', prefix: '', text: '山田', full: '山田 太郎' }]);
+  });
+
+  it('朝に出るだけの日は名前を出さない（今夜の客と読み違えないため）', () => {
+    const leaving = named('stay_6', '2026-12-05', '2026-12-06', '山田 太郎');
+    const arriving = named('stay_6', '2026-12-06', '2026-12-07', '長谷川 太郎');
+    expect(names([leaving], '2026-12-06')).toEqual([]);
+    expect(names([leaving, arriving], '2026-12-06').map((l: any) => l.text)).toEqual(['長谷川']);
+  });
+
+  it('同じ日に複数ある時は時刻の早い順（入力の順ではない）', () => {
+    const eve = named('day_train_eve', '2026-12-10', '2026-12-10', '渡辺', ['room_train|2026-12-10|18']);
+    const am = named('day_train_am', '2026-12-10', '2026-12-10', '伊予市役所', ['room_train|2026-12-10|9', 'room_train|2026-12-10|10']);
+    const pm = named('day_train_pm', '2026-12-10', '2026-12-10', '山本 一郎', ['room_train|2026-12-10|13']);
+    expect(names([eve, am, pm], '2026-12-10').map((l: any) => l.text)).toEqual(['伊予市役', '山本', '渡辺']);
+  });
+
+  it('時刻が分からない予約は入力の順のまま後ろに並ぶ', () => {
+    const a = named('day_kitchen', '2026-12-10', '2026-12-10', '甲');
+    const b = named('day_kitchen', '2026-12-10', '2026-12-10', '乙');
+    const c = named('day_kitchen', '2026-12-10', '2026-12-10', '丙', ['room_kitchen|2026-12-10|10']);
+    expect(names([a, b, c], '2026-12-10').map((l: any) => l.text)).toEqual(['丙', '甲', '乙']);
+  });
+
+  it('枠の印（サウナの A〜D）を付けられる。印の1文字ぶん名前は短くなる', () => {
+    const r = named('sauna_2', '2026-12-12', '2026-12-12', '長宗我部 元親', ['sauna|2026-12-12|12']);
+    const lines = names([r], '2026-12-12', { prefixOf: () => 'B' });
+    expect(lines).toEqual([{ kind: 'day', prefix: 'B', text: '長宗我', full: '長宗我部 元親' }]);
+  });
+
+  it('枠の印が取れない予約（空文字・文字列以外）は印なしで4文字', () => {
+    const r = named('sauna_2', '2026-12-12', '2026-12-12', '長宗我部 元親');
+    expect(names([r], '2026-12-12', { prefixOf: () => '' })[0]).toMatchObject({ prefix: '', text: '長宗我部' });
+    expect(names([r], '2026-12-12', { prefixOf: () => undefined })[0]).toMatchObject({ prefix: '', text: '長宗我部' });
+  });
+
+  it('名前の無い予約も行は出す（「？」）＝予約があること自体は消さない', () => {
+    const noName = { planId: 'stay_6', startDate: '2026-12-05', endDate: '2026-12-06' };
+    const blank = named('stay_6', '2026-12-05', '2026-12-06', '   ');
+    const lines = names([noName, blank], '2026-12-05');
+    expect(lines.map((l: any) => l.text)).toEqual(['？', '？']);
+    expect(lines.map((l: any) => l.full)).toEqual(['', '']);
+  });
+
+  it('壊れた入力でも落ちない', () => {
+    expect(names(undefined as any, '2026-12-05')).toEqual([]);
+    expect(names([null, undefined, {}], '2026-12-05').length).toBeGreaterThanOrEqual(0);
+  });
+
+  it('並べ替え用の内部の値を外へ漏らさない', () => {
+    const r = named('stay_6', '2026-12-05', '2026-12-06', '高橋');
+    expect(Object.keys(names([r], '2026-12-05')[0]).sort()).toEqual(['full', 'kind', 'prefix', 'text']);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────
+// 印刷（2026-12-03 運営要望「予約簿一覧を印刷すると下にだいぶ余白がある」）
+// ─────────────────────────────────────────────────────────────
+
+describe('印刷 — 行の高さの見積もり', () => {
+  const L = Ledger.PRINT_LAYOUT;
+  const rowH = (cells: any): number => Ledger.ledgerPrintRowHeight(cells);
+
+  it('何も入っていない行は最低の高さ', () => {
+    expect(rowH([])).toBe(L.rowMin);
+    expect(rowH([{ marks: 0, names: 0 }, {}])).toBe(L.rowMin);
+    expect(rowH(undefined)).toBe(L.rowMin);
+  });
+
+  it('行の高さは、いちばん背の高いマスで決まる', () => {
+    const low = { marks: 1, names: 1 };
+    const high = { marks: 2, names: 2 };
+    expect(rowH([low, high, low])).toBe(rowH([high]));
+    expect(rowH([high])).toBeGreaterThan(rowH([low]));
+  });
+
+  it('記号が3行以上のマスは詰めた行の高さで数える', () => {
+    expect(rowH([{ marks: 3, names: 0 }])).toBeCloseTo(L.cellPad + 3 * L.markLineTight, 5);
+    expect(rowH([{ marks: 2, names: 1 }])).toBeCloseTo(L.cellPad + 2 * L.markLine + L.nameLine, 5);
+  });
+
+  it('枠の印付きの名前（サウナ）は1行が少し高い', () => {
+    const plain = rowH([{ marks: 0, names: 4 }]);
+    const prefixed = rowH([{ marks: 0, names: 4, prefixed: true }]);
+    expect(prefixed).toBeCloseTo(L.cellPad + 4 * L.nameLinePrefixed, 5);
+    expect(prefixed).toBeGreaterThan(plain);
+  });
+});
+
+describe('印刷 — 紙1枚に合わせる', () => {
+  const L = Ledger.PRINT_LAYOUT;
+  const avail = L.pageHeight - L.headHeight - L.slack;
+  const fit = (rows: any, buildings: number) => Ledger.ledgerPrintFit(rows, buildings);
+  const fixed = (buildings: number) => L.theadHeight + buildings * L.buildingHeight + 1;
+
+  it('ふだんの月（全カテゴリ・20行）は縮めずに紙の下まで広げる＝下の余白を埋める', () => {
+    const rows = new Array(20).fill(L.rowMin);
+    const r = fit(rows, 5);
+    expect(r.zoom).toBe(1);
+    expect(r.tableHeightPx).toBe(Math.round(avail));
+  });
+
+  it('カテゴリで絞った数行は、行を伸ばしすぎない（上限あり）', () => {
+    const rows = new Array(3).fill(L.rowMin);
+    const r = fit(rows, 1);
+    expect(r.zoom).toBe(1);
+    expect(r.tableHeightPx).toBe(Math.round(fixed(1) + 3 * L.rowFillMax));
+    expect(r.tableHeightPx).toBeLessThan(avail);
+  });
+
+  it('予約が詰まって1枚に収まらない月は、広げずに表を縮める', () => {
+    const rows = new Array(20).fill(40);
+    const r = fit(rows, 5);
+    expect(r.tableHeightPx).toBe(0);
+    expect(r.zoom).toBeLessThan(1);
+    // 縮めた後は使える高さに収まる
+    expect((fixed(5) + 20 * 40) * r.zoom).toBeLessThanOrEqual(avail);
+  });
+
+  it('縮める倍率には下限がある（読めない大きさにしない）', () => {
+    const r = fit(new Array(20).fill(200), 5);
+    expect(r.zoom).toBe(L.minZoom);
+  });
+
+  it('ちょうど収まる月は縮めも広げもしない', () => {
+    const rows = [avail - fixed(0)];
+    expect(fit(rows, 0)).toEqual({ zoom: 1, tableHeightPx: Math.round(avail) });
+  });
+
+  it('壊れた入力でも落ちない', () => {
+    expect(fit(undefined, 0).zoom).toBe(1);
+    expect(fit([NaN, -5, 0], 1).zoom).toBe(1);
+  });
+});
+
+describe('月俯瞰の画面（staff2.html）と ledger.js のつながり', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const fs = require('fs');
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const path = require('path');
+  const html: string = fs.readFileSync(path.join(__dirname, '../../staff2.html'), 'utf8');
+
+  it('キャンプは区画①〜⑧がそれぞれ行になっている', () => {
+    for (let n = 1; n <= 8; n++) {
+      expect(html).toMatch(new RegExp(`\\{ id: 'camp_${n}', name: 'キャンプ区画[①-⑧]', building: 'アウトドア'`));
+    }
+  });
+
+  it('区画を持たない古いキャンプ予約の行を残している（その月にある時だけ出す）', () => {
+    expect(html).toMatch(/\{ id: 'camp', name: 'キャンプ場（区画なし）'[^}]*legacyOnly: true \}/);
+  });
+
+  it('区画の id を「camp」へまとめ直していない（まとめると区画の行が空白になる）', () => {
+    const m = html.match(/function facilityRowId\(roomId\) \{([\s\S]*?)\n\}/);
+    expect(m).not.toBeNull();
+    expect(m![1]).toContain("'sauna_share'");
+    expect(m![1]).not.toContain('camp');
+  });
+
+  it('ledger.js を版つきで読み込んでいる（古い ledger.js が残った端末で名前が出ないのを防ぐ）', () => {
+    expect(html).toMatch(/<script src="assets\/js\/ledger\.js\?v=\d{8}"><\/script>/);
+  });
+
+  it('名前と印刷の関数を画面が呼んでいる', () => {
+    for (const fn of ['ledgerNameLines', 'ledgerPrintRowHeight', 'ledgerPrintFit']) {
+      expect(html).toContain('NisshoLedger.' + fn);
+      expect(typeof Ledger[fn]).toBe('function');
+    }
+  });
+
+  it('印刷の表の幅を倍率で割っていない（割ると右端の日付が紙から切れる）', () => {
+    expect(html).toContain('zoom: var(--print-zoom, 1);');
+    expect(html).not.toMatch(/width:\s*calc\(100% \/ var\(--print-zoom/);
+  });
+});
