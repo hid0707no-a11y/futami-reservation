@@ -18,6 +18,7 @@ import {
   computeServerPricing,
 } from '../src/lib/pricingServer';
 import { RESERVATION_PLAN_RULES, CanonicalReservation } from '../src/lib/reservationPlans';
+import { JP_HOLIDAYS_2026_2027 } from '../src/constants';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const NisshoPricing = require('../../assets/js/pricing.js');
@@ -230,6 +231,13 @@ describe('平日割・祝日 サーバ自律判定', () => {
     expect(isJapaneseHoliday('2026-05-13')).toBe(false);  // 平日
     expect(isJapaneseHoliday('')).toBe(false);
   });
+  // 年に1度の更新で片方だけ直すと、画面の金額とサーバの金額が食い違う
+  it('祝日の表は、画面（index.html）とサーバ（constants.ts）で完全に同じ', () => {
+    const block = indexHtml.match(/const JP_HOLIDAYS_2026_2027 = new Set\(\[([\s\S]*?)\]\)/);
+    const screen = (block?.[1] ?? '').match(/'\d{4}-\d{2}-\d{2}'/g)?.map(d => d.slice(1, -1)) ?? [];
+    expect(screen.length).toBeGreaterThan(0);
+    expect(screen).toEqual([...JP_HOLIDAYS_2026_2027]);
+  });
   it('平日(水)の枠内は割引・枠外/週末/祝日は非割引', () => {
     // 2026-05-13(水) 非祝日
     expect(isTennisWeekdayDiscountSlot('2026-05-13', '0900')).toBe(true);  // 09:00-10:00 ⊂ 8:30-17:00
@@ -393,6 +401,20 @@ describe('computeServerPricing：みどり（学生区分の復元）', () => {
     const r = computeServerPricing(midoriC('midori_am'), { isResident: false, declaredPricing: { total: 1 } });
     expect(r.pricing.total).toBe(2200);
     expect(r.mismatch).toEqual({ claimedTotal: 1, computedTotal: 2200 });
+  });
+  // 2026-12-23：料金改定で画面とサーバの反映がずれた時間帯に、学生が一般料金で保存されていた
+  it('★isStudent:true は、申告 total がずれていても学生料金（一般へ落とさない）', () => {
+    const r = computeServerPricing(midoriC('midori_eve'), {
+      isResident: true, declaredPricing: { total: 1570, isStudent: true },
+    });
+    expect(r.pricing.total).toBe(1580);
+    expect(r.mismatch).toEqual({ claimedTotal: 1570, computedTotal: 1580 });
+  });
+  it('isStudent:false は、申告 total が学生料金と同じでも一般料金', () => {
+    const r = computeServerPricing(midoriC('midori_eve'), {
+      isResident: true, declaredPricing: { total: 1580, isStudent: false },
+    });
+    expect(r.pricing.total).toBe(2730);
   });
   it('夜間は照明時間数（0-5）をサーバ計算して加算', () => {
     const r = computeServerPricing(midoriC('midori_eve'), { isResident: true, declaredPricing: { total: 2730 + 1890 * 3, midori: { lightingHours: 3 } } });

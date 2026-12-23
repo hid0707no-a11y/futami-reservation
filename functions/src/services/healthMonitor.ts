@@ -13,6 +13,7 @@ import {
   verifyDiscordConnection,
   verifySmtpConnection,
 } from '../lib/mail';
+import { saunaNotifyEmails } from '../lib/notifyRecipients';
 import { HOLIDAY_TABLE_END, HOLIDAY_WARN_FROM } from '../constants';
 
 export async function runStaffHealthCheck(db: admin.firestore.Firestore): Promise<void> {
@@ -63,7 +64,7 @@ export async function runStaffHealthCheck(db: admin.firestore.Firestore): Promis
     failures.push(`Firebase Auth listUsers エラー: ${e.message || e}`);
   }
 
-  // --- Check 5: 祝日テーブル期限（index.html JP_HOLIDAYS_2026_2027）---
+  // --- Check 5: 祝日テーブル期限（JP_HOLIDAYS_2026_2027 は index.html と constants.ts の2か所にある）---
   // JST 基準の今日。onSchedule は 08:30 JST（=UTC 前日 23:30）実行のため、
   // UTC の toISOString だと判定日が1日早まる。+9h して JST 日付に補正する。
   const today = new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
@@ -71,7 +72,8 @@ export async function runStaffHealthCheck(db: admin.firestore.Firestore): Promis
     checks.holiday_table_current = false;
     failures.push(
       `祝日テーブル JP_HOLIDAYS_2026_2027 が ${HOLIDAY_TABLE_END} で失効間近（今日=${today}）。` +
-      'index.html の JP_HOLIDAYS_2026_2027 を 2028-2029 用に更新してください。' +
+      'index.html と functions/src/constants.ts（祝日の表・HOLIDAY_TABLE_END・HOLIDAY_WARN_FROM）の両方を ' +
+      '2028-2029 用に更新し、functions もデプロイしてください（片方だけだと、画面とサーバで料金が食い違います）。' +
       ' 手順: 00_projects/futami_reservation/CLAUDE.md「年次メンテナンスタスク」節を参照。'
     );
   } else {
@@ -174,6 +176,17 @@ export async function runStaffHealthCheck(db: admin.firestore.Firestore): Promis
       checks.monitor_secondary_channel = false;
       failures.push(`Discord webhook 到達確認失敗（削除・失効・通信障害の疑い）: ${e.message || e}`);
     }
+  }
+
+  // --- Check 10: サウナ担当の追加通知先 ---
+  // .env の無い端末・行の欠けた端末からデプロイすると静かに消え、予約時の ERROR ログにしか出ない。
+  // 宛先は本文にもログにも出さない（件数だけ）。
+  checks.sauna_notify_recipients = saunaNotifyEmails().length > 0;
+  if (!checks.sauna_notify_recipients) {
+    failures.push(
+      'SAUNA_NOTIFY_EMAILS が 0件：サウナ予約の担当者への通知が止まっています。' +
+      'functions/.env の該当行を確認して再デプロイしてください'
+    );
   }
 
   // --- 判定 + 通知 ---

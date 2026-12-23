@@ -19,13 +19,11 @@ const db = admin.firestore();
 
 // 環境変数を消した後に import（モジュール初期化時に env 読まれるため）
 import { syncReservationsToSheets } from '../../src/services/sheetsSync';
+import { clearFirestore } from './helpers/clearFirestore';
 
 describe('sheetsSync integration (emulator)', () => {
   beforeEach(async () => {
-    await fetch(
-      'http://127.0.0.1:8080/emulator/v1/projects/futami-yoyaku-492607/databases/(default)/documents',
-      { method: 'DELETE' }
-    ).catch(() => { /* noop */ });
+    await clearFirestore(db);
   });
 
   it('SHEETS_SYNC_ID 未設定 + ALLOW_SHEETS_SKIP=1 なら reservations 件数に関わらず { synced: 0, cancelled: 0 } で安全スキップ', async () => {

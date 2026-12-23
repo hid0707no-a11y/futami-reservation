@@ -32,10 +32,10 @@ jest.mock('../../src/lib/mail', () => ({
 }));
 
 import * as admin from 'firebase-admin';
+import { clearFirestore } from './helpers/clearFirestore';
 import { createReservation } from '../../src/handlers/createReservation';
 
 const db = admin.firestore();
-const EMU_HOST = process.env.FIRESTORE_EMULATOR_HOST || '127.0.0.1:8080';
 
 function invoke(handler: any, req: any): Promise<{ statusCode: number; body: any }> {
   return new Promise((resolve, reject) => {
@@ -54,12 +54,7 @@ function invoke(handler: any, req: any): Promise<{ statusCode: number; body: any
   });
 }
 
-async function clearDb() {
-  await fetch(
-    `http://${EMU_HOST}/emulator/v1/projects/futami-yoyaku-492607/databases/(default)/documents`,
-    { method: 'DELETE' },
-  ).catch(() => { /* noop */ });
-}
+const clearDb = () => clearFirestore(db);
 
 function addDays(date: string, days: number): string {
   const d = new Date(date + 'T00:00:00Z');

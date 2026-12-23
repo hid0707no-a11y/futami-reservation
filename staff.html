@@ -10,14 +10,16 @@
 <meta name="theme-color" content="#0f3460">
 
 <title>ふたみ予約管理</title>
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://www.gstatic.com https://apis.google.com; style-src 'self' 'unsafe-inline'; connect-src 'self' https://asia-northeast1-futami-yoyaku-492607.cloudfunctions.net https://*.googleapis.com https://*.firebaseapp.com; img-src 'self' data:; font-src 'self'; frame-src https://*.firebaseapp.com;">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://www.gstatic.com https://apis.google.com; style-src 'self' 'unsafe-inline'; connect-src 'self' https://asia-northeast1-futami-yoyaku-492607.cloudfunctions.net https://*.googleapis.com https://*.firebaseapp.com https://zipcloud.ibsnet.co.jp; img-src 'self' data:; font-src 'self'; frame-src https://*.firebaseapp.com;">
 <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-auth-compat.js"></script>
 <!-- 認証共通化 2026-05-05 Phase B-2：staff/staff2/staff_tennis.html で重複していたコードを集約 -->
-<script src="assets/js/auth-bootstrap.js?v=20260825" data-load-fn="loadGcalData"></script>
+<script src="assets/js/auth-bootstrap.js?v=20261223" data-load-fn="loadGcalData"></script>
 <!-- 施設×日付（＋時）の休止判定 isFacilitySlotClosed を index.html と共有（2026-08-02）。
      ?v= はブラウザキャッシュ対策。読めなかった場合に備えて呼び出し側で typeof 判定する。 -->
-<script src="assets/js/availability.js?v=20260802"></script>
+<script src="assets/js/availability.js?v=20261223"></script>
+<!-- 占有・空き・表を出すか・確認文の判定（2026-12-23）。中身を変えたら ?v= を必ず上げる。 -->
+<script src="assets/js/staff-view.js?v=20261223"></script>
 <link rel="manifest" href="data:application/json;base64,eyJuYW1lIjoi44G144Gf44G/5LqI57SE566h55CGIiwic2hvcnRfbmFtZSI6IuS6iOe0hOeuoeeQhiIsInN0YXJ0X3VybCI6Ii4vc3RhZmYuaHRtbCIsImRpc3BsYXkiOiJzdGFuZGFsb25lIiwiYmFja2dyb3VuZF9jb2xvciI6IiMwZjM0NjAiLCJ0aGVtZV9jb2xvciI6IiMwZjM0NjAifQ==">
 <style>
 /* ===== リセット・ベース ===== */
@@ -68,6 +70,8 @@ body {
   font-weight: 700;
   white-space: nowrap;
 }
+/* 年は日付の上に小さく置く（横に並べると、タブレットの幅でボタンがつぶれる） */
+.header-date small { display: block; font-size: 0.8rem; line-height: 1.1; }
 .header-row button {
   background: rgba(255,255,255,0.15);
   border: none;
@@ -218,7 +222,7 @@ body {
 }
 .cell:active { opacity: 0.7; }
 .cell.available { background: var(--green); color: #fff; }
-.cell.closed { background: var(--gray); color: #9ca3af; }
+.cell.closed { background: var(--gray); color: #9ca3af; cursor: default; }
 /* 休止設定（facilityClosed）中の枠。予約済み＝ベタ塗り／空き＝緑 と混同しないよう斜線で示す（2026-08-02） */
 .cell.facility-closed {
   background: repeating-linear-gradient(45deg, #e5e7eb, #e5e7eb 5px, #f8fafc 5px, #f8fafc 10px);
@@ -255,6 +259,10 @@ body {
   border-radius: 0;
 }
 .block-cell:active { opacity: 0.7; }
+/* 1時間のマスに2件（8:30〜・9:30〜 のテニスが続く時）。上下に分けて両方出す */
+.cell-split { display: flex; flex-direction: column; gap: 2px; }
+.cell-split .block-cell { min-height: 26px; padding: 2px; border-radius: 6px; font-size: 0.6rem; }
+.cell-split .cell-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 58px; }
 /* 連結ブロック左端 */
 .block-cell.block-start { border-radius: 8px 0 0 8px; }
 /* 連結ブロック右端 */
@@ -591,9 +599,21 @@ td.block-start-td + td.block-mid { border-left: none; }
   /* 休止設定の案内文など長いメッセージが画面外へはみ出さないよう折り返す（2026-08-02） */
   max-width: min(92vw, 560px);
   line-height: 1.5;
+  white-space: pre-line;
   text-align: center;
 }
 .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+/* ===== 予約を読み込めていない時（2026-12-23） ===== */
+.stale-band { background: #b91c1c; color: #fff; padding: 10px 16px; font-size: 0.9rem; font-weight: 700; line-height: 1.6; }
+.board-message { padding: 48px 16px; text-align: center; font-size: 1rem; font-weight: 700; line-height: 1.8; background: #fff; }
+.stale-band button, .board-message button { margin-left: 8px; padding: 8px 16px; border: 1px solid #9ca3af; border-radius: 8px; background: #fff; color: #1a1a2e; font-size: 0.9rem; font-weight: 700; cursor: pointer; }
+.btn-submit:disabled { opacity: 0.5; cursor: default; }
+/* 休館日・休館か確認できない日の知らせ（2026-12-23） */
+.day-band { padding: 10px 16px; font-size: 0.9rem; font-weight: 700; line-height: 1.6; background: #fee2e2; color: #7f1d1d; }
+.day-band.unknown { background: #fef3c7; color: #78350f; }
+.form-hint { font-size: 0.8rem; color: #92400e; font-weight: 600; margin-top: 4px; }
+.form-hint:empty { display: none; }
 
 /* ===== レスポンシブ ===== */
 @media (min-width: 768px) {
@@ -671,6 +691,11 @@ td.block-start-td + td.block-mid { border-left: none; }
   </div>
 </div>
 
+<!-- 直近の読み込みに失敗している時だけ出す（表は前に読めた内容） -->
+<div class="stale-band" id="staleBand" style="display:none"></div>
+<!-- 休館日の知らせ（読めていない日は「確認できません」と出す） -->
+<div class="day-band" id="dayBand" style="display:none"></div>
+
 <!-- マトリクス -->
 <div class="matrix-wrapper">
   <table class="matrix" id="matrixTable">
@@ -716,8 +741,8 @@ td.block-start-td + td.block-mid { border-left: none; }
   </div>
   <div id="conflictArea"></div>
   <div class="form-group">
-    <label>お名前</label>
-    <input type="text" id="addName" placeholder="予約者名">
+    <label>お名前（必須）</label>
+    <input type="text" id="addName" placeholder="予約者名" maxlength="50">
   </div>
   <!-- フリガナ（2026-08-25 運営要望⑩）。電話受付では聞けないことがあるため任意 -->
   <div class="form-group">
@@ -725,8 +750,8 @@ td.block-start-td + td.block-mid { border-left: none; }
     <input type="text" id="addKana" placeholder="ヤマダ タロウ" maxlength="50">
   </div>
   <div class="form-group">
-    <label>電話番号</label>
-    <input type="tel" id="addPhone" placeholder="090-xxxx-xxxx">
+    <label>電話番号（必須）</label>
+    <input type="tel" id="addPhone" placeholder="090-xxxx-xxxx" maxlength="20">
   </div>
   <!-- サウナの利用回数（2026-12-03 運営要望）。施設がサウナのときだけ出す。電話受付では聞けないことがあるため任意。
        ★選択肢の値と表記は functions/src/lib/saunaVisit.ts と揃える（tests/saunaVisit.test.ts が突合） -->
@@ -745,21 +770,22 @@ td.block-start-td + td.block-mid { border-left: none; }
       <input type="text" id="addZip" placeholder="例：799-1471" inputmode="numeric" maxlength="8" style="flex:1 1 0;min-width:0;padding:8px;border:1px solid #ccc;border-radius:6px;font-size:15px">
       <button type="button" onclick="lookupAddAddress()" style="flex:0 0 auto;padding:8px 18px;background:#e8eef3;color:#333;border:1px solid #c7d3dd;border-radius:6px;font-size:14px;font-weight:600;white-space:nowrap;cursor:pointer">住所検索</button>
     </div>
-    <input type="text" id="addAddress1" placeholder="都道府県・市区町村・町名" style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;font-size:14px;margin-bottom:6px">
-    <input type="text" id="addAddress2" placeholder="番地・建物名" style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;font-size:14px">
+    <input type="text" id="addAddress1" maxlength="100" placeholder="都道府県・市区町村・町名" style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;font-size:14px;margin-bottom:6px">
+    <input type="text" id="addAddress2" maxlength="100" placeholder="番地・建物名" style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;font-size:14px">
     <div id="addZipStatus" style="font-size:12px;margin-top:4px;display:none"></div>
   </div>
   <div class="form-group">
     <label>人数</label>
-    <input type="number" id="addCount" min="1" max="100" value="1">
+    <input type="number" id="addCount" min="1" max="150" value="1">
+    <div class="form-hint" id="addCountHint"></div>
   </div>
   <div class="form-group">
     <label>備考</label>
-    <textarea id="addNote" rows="2" placeholder="特記事項があれば"></textarea>
+    <textarea id="addNote" rows="2" maxlength="500" placeholder="特記事項があれば"></textarea>
   </div>
   <div class="form-actions">
     <button class="btn-cancel" onclick="closeAddForm()">キャンセル</button>
-    <button class="btn-submit" onclick="submitReservation()">予約登録</button>
+    <button class="btn-submit" id="addSubmitBtn" onclick="submitReservation()">予約登録</button>
   </div>
 </div>
 
@@ -927,6 +953,18 @@ const PLANS = [
   { id: '__gcal__', name: 'Googleカレンダー', rooms: [], slots: [], price: '-', badge: '\uD83D\uDCC5 GCal', color: '#64748b' },
 ];
 
+// ふたみの日のサウナ（plan_sauna_futami）。PLANS には入れない＝入れると予約追加の候補や
+// 占有の計算に混ざる。料金の正本は docs/pricing.json（tests/staffView.test.ts が突合する）。
+const FUTAMI_SAUNA = { price: '1名2,300円（2〜8名）', minGuests: 2, maxGuests: 8 };
+
+// 詳細・検索・履歴に出すプラン名と料金。hours はその予約が押さえている時。
+function planForDisplay(planId, hours) {
+  const plan = PLANS.find(p => p.id === planId);
+  if (plan || planId !== 'plan_sauna_futami') return plan;
+  const time = SV.planTimeLabel(planId, hours);
+  return { id: planId, name: '貸切サウナ' + (time ? ' ' + time : '') + '（ふたみの日）', badge: '🧖', price: FUTAMI_SAUNA.price, slots: [] };
+}
+
 // マトリクスに表示する時間列（8:00〜22:00 = 15列だが、表示は8〜21の14列）
 const DISPLAY_HOURS = [8,9,10,11,12,13,14,15,16,17,18,19,20,21];
 const HOUR_COUNT = DISPLAY_HOURS.length;
@@ -934,7 +972,13 @@ const HOUR_COUNT = DISPLAY_HOURS.length;
 // ===== 状態管理 =====
 let currentDate = new Date();
 currentDate.setHours(0,0,0,0);
-const STORAGE_KEY = 'futami_reservations_v3';
+const STORAGE_KEY = 'futami_reservations_v3'; // 旧。起動時に消すだけ（予約が氏名・電話ごと残っている端末がある）
+const CHECKIN_KEY = 'futami_checkin_v1';
+const CHECKIN_KEEP_DAYS = 60;
+
+// 判定の部品（assets/js/staff-view.js）。読めていない時は表を出さない＝空きの誤案内を防ぐ。
+const SV = (typeof NisshoStaffView === 'object' && NisshoStaffView !== null
+  && typeof NisshoStaffView.dayNotice === 'function') ? NisshoStaffView : null;
 
 // ===== ユーティリティ =====
 function dateStr(d) {
@@ -963,11 +1007,16 @@ function formatDateDisplay(d) {
 // APIキーは廃止済み。Firebase Auth IDトークンのみで認証。
 let GCAL_BOOKINGS = [];
 let LAST_SYNC_AT = null;
+let LOAD_SEQ = 0;         // 読み込みを始めた順の番号
+let LOAD_APPLIED = 0;     // 表に出している読み込みの番号
+let LOAD_FAILED = false;  // 直近の読み込みが失敗したか
 let FUTAMI_DAYS = new Set();
 let FUTAMI_DAYS_LOADED = false;
 // 施設単位の休止設定（config/business_calendar の facilityClosed）。
 // 未取得・未設定なら空配列＝導入前とまったく同じ表示になる（2026-08-02）。
 let FACILITY_CLOSED = [];
+let BUSINESS_CAL = null;      // 休館日の設定（定休曜日・特別営業日・臨時休業日）。前に読めた内容を持ち続ける
+let BUSINESS_CAL_OK = false;  // 直近の読み込みで読めたか
 
 function safeStoredInteger(value, min, max, fallback) {
   const n = Number(value);
@@ -990,30 +1039,6 @@ function normalizeStoredTennisTimes(value) {
     return [hour + '00', hour + '30'];
   }
   return [];
-}
-
-function formatTennisTimeRanges(values) {
-  const minutes = Array.from(new Set((values || []).map(value => {
-    if (!/^\d{4}$/.test(value)) return null;
-    const hour = Number(value.slice(0, 2));
-    const minute = Number(value.slice(2));
-    return Number.isInteger(hour) && (minute === 0 || minute === 30) ? hour * 60 + minute : null;
-  }).filter(value => value !== null))).sort((a, b) => a - b);
-  if (minutes.length === 0) return '';
-  const label = total => String(Math.floor(total / 60)).padStart(2, '0') + ':' + String(total % 60).padStart(2, '0');
-  const ranges = [];
-  let start = minutes[0];
-  let last = minutes[0];
-  for (let i = 1; i < minutes.length; i++) {
-    if (minutes[i] === last + 30) {
-      last = minutes[i];
-    } else {
-      ranges.push(label(start) + ' 〜 ' + label(last + 30));
-      start = last = minutes[i];
-    }
-  }
-  ranges.push(label(start) + ' 〜 ' + label(last + 30));
-  return ranges.join('、');
 }
 
 // API レスポンスの予約 → staff用形式に変換（複数部屋なら複数レコード）
@@ -1043,21 +1068,13 @@ function convertApiReservation(r) {
     }
   }
 
-  let guestsTotal = 1;
-  const safeGuestCount = safeStoredInteger(r.guestCount, 1, 150, null);
-  if (safeGuestCount !== null) {
-    guestsTotal = safeGuestCount;
-  } else if (r.guests && typeof r.guests === 'object') {
-    const adult = safeStoredInteger(r.guests.adult, 0, 150, 0);
-    const elementary = safeStoredInteger(r.guests.elementary, 0, 150, 0);
-    const child = safeStoredInteger(r.guests.child, 0, 150, 0);
-    const total = adult + elementary + child;
-    guestsTotal = total > 0 && total <= 150 ? total : 1;
-  }
   const safeNights = safeStoredInteger(r.nights, 0, 14, 0);
+  const party = SV.partyInfo(r); // 区画数と人数。聞いていない人数は空
+  const pricingNote = SV.pricingNote(r);
 
   const records = [];
   const roomList = Array.from(allRooms);
+  const planHours = (planDef && Array.isArray(planDef.slots)) ? planDef.slots : [];
   for (const roomId of roomList) {
     const todayHours = [];
     const nextDayHours = [];
@@ -1094,11 +1111,13 @@ function convertApiReservation(r) {
     records.push({
       id: r.id + (roomList.length > 1 ? '_' + roomId : ''),
       _origId: r.id,
-      displayId: r.displayId || null, // 2026-05-13 要望#8: 短縮表示用ID（未保存の旧予約は null、staff.html:renderDetail で fallback）
+      displayId: r.displayId || null, // 2026-05-13 要望#8: 短縮表示用ID（未保存の旧予約は null、出す時に SV.displayIdOf が補う）
       date: r.startDate,
       endDate: r.endDate,
       nights: safeNights,
       roomId,
+      allRoomIds: roomList, // この予約の全部屋（詳細と確認文で「何部屋で1件か」を出す）
+      hoursByDate: SV.hoursByDate(r, roomId, planHours),
       planId: normalizedPlanId,
       name: (r.customer && r.customer.name) || '',
       kana: (r.customer && r.customer.kana) || '', // 2026-08-25 要望⑩
@@ -1109,20 +1128,20 @@ function convertApiReservation(r) {
       zip: (r.customer && r.customer.zip) || '',
       address1: (r.customer && r.customer.address1) || '',
       address2: (r.customer && r.customer.address2) || '',
-      guests: guestsTotal,
+      party,
+      peopleText: SV.peopleText(r),
       slotsOverride: combinedHours.length > 0 ? combinedHours : undefined,
       tennisTimes: tennisTimes.length > 0 ? Array.from(new Set(tennisTimes)) : undefined,
       checkedIn: r.status === 'checked_in',
       isFutamiDay: !!r.isFutamiDay,
-      guestCount: safeGuestCount,
       pricingTotal: (r.pricing && typeof r.pricing.total === 'number') ? r.pricing.total : null,
+      pricingNote,
       // 入金ステータス（2026-08-25 要望⑧）。createReservation は {method:'onsite', status:'unpaid'} を書く。
       paymentStatus: (r.payment && r.payment.status) || '',
       paymentMethod: (r.payment && r.payment.method) || '',
       isCamp: !!r.isCamp,
       campRoomIds: Array.isArray(r.roomIds) ? r.roomIds.filter(x => typeof x === 'string' && x.startsWith('camp_')) : [],
       // slots（API由来・slot key配列 'camp_N|YYYY-MM-DD|HH'）
-      // computeCampOccupancyExcluding で他予約の占有 camp_N 判定に使用
       slots: Array.isArray(r.slots) ? r.slots.slice() : [],
       note: r.note || '',
     });
@@ -1130,40 +1149,40 @@ function convertApiReservation(r) {
   return records;
 }
 
-// 営業カレンダーから施設休止設定だけを取り込む（2026-08-02）。
-// ★この関数は絶対に throw しない：休止設定が取れなくても予約一覧の表示は続ける
-//   （休止マークが出ないだけで、従来と同じ画面になる）。
-async function loadFacilityClosed() {
+// 営業カレンダー（休館日と施設ごとの停止）を読む。読めなければ null。
+// ★この関数は絶対に throw しない：読めなくても予約一覧の表示は続ける
+//   （休館かどうかは「確認できません」と出し、営業日と断定しない）。
+async function loadBusinessCalendar() {
   try {
-    const res = await fetch(API_BASE + '/businessCalendar?t=' + Date.now());
-    if (!res.ok) return;
+    // fresh=1：サーバの60秒の控えを通さない（『休館・休止設定』で直した直後に古い内容を出さない）
+    const res = await fetch(API_BASE + '/businessCalendar?fresh=1&t=' + Date.now());
+    if (!res.ok) throw new Error('businessCalendar HTTP ' + res.status);
     const data = await res.json();
-    // 要素の形式チェックは availability.js 側が持つ（壊れた要素は無視される）
-    FACILITY_CLOSED = (data && Array.isArray(data.facilityClosed))
-      ? data.facilityClosed.filter(v => typeof v === 'string')
-      : [];
+    if (!data || !['defaultClosedDays', 'forceOpen', 'forceClosed'].every(k => Array.isArray(data[k]))) {
+      throw new Error('businessCalendar returned malformed data');
+    }
+    return data;
   } catch (e) {
     console.warn('[api] businessCalendar load failed:', e);
+    return null;
   }
 }
 
-// 施設×日付（×時）が休止中か。
+// 施設×日付（×時）が休止中か。checkoutDate は宿泊の時だけ渡す（朝に出るだけの日の終日停止は当てない）。
 // availability.js が読めていない環境では false（＝従来表示）に倒す。
-function isFacilityClosedAt(roomId, ds, hour) {
+function isFacilityClosedAt(roomId, ds, hour, checkoutDate) {
   const lib = window.NisshoAvailability;
   if (!lib || typeof lib.isFacilitySlotClosed !== 'function') return false;
-  return lib.isFacilitySlotClosed(FACILITY_CLOSED, roomId, ds, hour);
+  return lib.isFacilitySlotClosed(FACILITY_CLOSED, roomId, ds, hour, checkoutDate);
 }
 
 async function loadGcalData() {
-  // 再同期が失敗した場合、古い特別日Setで通常/特別サウナを逆送信しない。
-  FUTAMI_DAYS_LOADED = false;
+  const seq = ++LOAD_SEQ;
   try {
-    const authH = await getAuthHeader();
-    const [res, futamiRes] = await Promise.all([
-      fetch(API_BASE + '/listReservations?t=' + Date.now(), { headers: authH }),
+    const [res, futamiRes, calendar] = await Promise.all([
+      staffFetch('/listReservations?t=' + Date.now()),
       fetch(API_BASE + '/futamiDays?t=' + Date.now()),
-      loadFacilityClosed(), // ← 失敗しても reject しない（予約一覧の取得を巻き込まない）
+      loadBusinessCalendar(), // ← 失敗しても reject しない（予約一覧の取得を巻き込まない）
     ]);
     if (!res.ok) throw new Error('reservation API fetch failed: ' + res.status);
     if (!futamiRes.ok) throw new Error('futamiDays API fetch failed: ' + futamiRes.status);
@@ -1173,20 +1192,71 @@ async function loadGcalData() {
         || !futamiData.dates.every(isRealIsoDateString)) {
       throw new Error('API returned malformed data');
     }
+    // あとから始めた読み込みがもう表に出ていれば、この返事は古い（取り消した予約が戻ってしまう）
+    if (!SV.isNewerLoad(seq, LOAD_APPLIED)) return;
     const reservations = data.reservations || [];
     GCAL_BOOKINGS = reservations
       .filter(r => r.status !== 'cancelled')
       .flatMap(convertApiReservation);
+    LOAD_APPLIED = seq;
+    LOAD_FAILED = false;
     FUTAMI_DAYS = new Set(futamiData.dates);
     FUTAMI_DAYS_LOADED = true;
+    BUSINESS_CAL_OK = calendar !== null;
+    if (calendar) {
+      BUSINESS_CAL = calendar;
+      // 要素の形式チェックは availability.js 側が持つ（壊れた要素は無視される）
+      FACILITY_CLOSED = Array.isArray(calendar.facilityClosed)
+        ? calendar.facilityClosed.filter(v => typeof v === 'string') : [];
+    }
     LAST_SYNC_AT = new Date();
     console.log('[api] loaded', GCAL_BOOKINGS.length, 'reservations at', LAST_SYNC_AT.toLocaleTimeString());
     updateSyncIndicator();
     if (typeof render === 'function') render();
+    syncOpenDetail();
   } catch (e) {
     console.warn('[api] load failed:', e);
+    if (seq < LOAD_APPLIED) return; // あとから始めた読み込みは成功している
+    LOAD_FAILED = true;
+    // 再同期が失敗した場合、古い特別日Setで通常/特別サウナを逆送信しない。
+    // ★読み込みを始めた時点では落とさない（30秒ごとの更新中に、サウナの登録が弾かれるため）。
+    FUTAMI_DAYS_LOADED = false;
     updateSyncIndicator(true);
+    render();
   }
+}
+
+// ===== 表を出してよいか（2026-12-23）=====
+// 読めていない時に表を出すと、全部屋が「空き」に見えて電話の返事を誤る。
+function currentBoardState() {
+  return SV ? SV.boardState({ hasData: LAST_SYNC_AT !== null, failed: LOAD_FAILED }) : 'failed';
+}
+function isBoardReadable() {
+  const state = currentBoardState();
+  return state === 'ok' || state === 'stale';
+}
+const BOARD_NOT_LOADED = '予約を読み込めていません。空き状況はまだ分かりません';
+
+function retryLoad() {
+  if (!SV) { location.reload(); return; }
+  LOAD_FAILED = false;
+  render();
+  loadGcalData();
+}
+
+// 表の代わりに出す中身。読めている時は null。
+function boardMessageHtml() {
+  const state = currentBoardState();
+  if (state === 'loading') return '予約を読み込んでいます…';
+  if (state === 'failed') return BOARD_NOT_LOADED + '。<br><button onclick="retryLoad()">再読み込み</button>';
+  return null;
+}
+
+function updateStaleBand() {
+  const band = document.getElementById('staleBand');
+  const stale = currentBoardState() === 'stale';
+  band.style.display = stale ? '' : 'none';
+  if (stale) band.innerHTML = escapeHtml(SV.staleNotice(LAST_SYNC_AT, new Date())) + '<button onclick="loadGcalData()">再読み込み</button>';
 }
 
 function updateSyncIndicator(error) {
@@ -1208,6 +1278,8 @@ function updateSyncIndicator(error) {
 
 // 30秒ごとに自動更新（ログイン済み＋タブがアクティブな場合のみ）
 setInterval(() => { if (_fbUser && !document.hidden) loadGcalData(); }, 30000);
+// 別のタブから戻った時は、次の定期更新を待たずに読み直す（裏にいる間は更新が止まっているため）
+document.addEventListener('visibilitychange', () => { if (_fbUser && !document.hidden) loadGcalData(); });
 
 // ===== 予約番号検索（要望#8 関連・2026-05-13 追加） =====
 // 電話で「F-XXXXXX」を聞かれたとき、スタッフが入力 → GCAL_BOOKINGS から filter で
@@ -1221,6 +1293,11 @@ function searchByDisplayId(query) {
     resultsEl.style.display = 'none';
     return;
   }
+  if (!isBoardReadable()) {
+    resultsEl.innerHTML = '<div style="padding:8px 12px;color:#b91c1c;font-weight:700">予約を読み込めていないため、検索できません</div>';
+    resultsEl.style.display = 'block';
+    return;
+  }
   // GCAL_BOOKINGS の各 record は convertApiReservation で部屋ごとに分割されているため
   // _origId（元 doc.id）で dedupe してから検索
   const seen = new Set();
@@ -1229,10 +1306,8 @@ function searchByDisplayId(query) {
     const origId = r._origId || r.id;
     if (seen.has(origId)) continue;
     seen.add(origId);
-    const displayId = r.displayId || (origId ? 'F-' + String(origId).substring(0, 6).toUpperCase() : '');
-    if (displayId && displayId.includes(q)) {
-      matches.push({ ...r, _displayId: displayId });
-    }
+    const summary = reservationSummary(r);
+    if (summary.displayId.includes(q)) matches.push({ r, summary });
   }
   if (matches.length === 0) {
     resultsEl.innerHTML = '<div style="padding:8px 12px;color:#9ca3af">該当する予約が見つかりません</div>';
@@ -1240,18 +1315,16 @@ function searchByDisplayId(query) {
     return;
   }
   let html = '';
-  for (const m of matches.slice(0, 20)) {
-    const room = ROOMS.find(x => x.id === m.roomId);
-    const planDef = PLANS.find(p => p.id === m.planId);
-    const planLabel = planDef ? (planDef.badge + ' ' + planDef.name) : (m.planId || '');
+  for (const { r, summary: s } of matches.slice(0, 20)) {
+    const planDef = planForDisplay(r.planId, r.slotsOverride);
+    const planLabel = planDef ? (planDef.badge + ' ' + planDef.name) : (r.planId || '');
+    // 部屋は全部出す＝3部屋で1件の予約を、1部屋の予約と読み違えない
     html += `
       <div style="padding:10px 12px;border-bottom:1px solid #f3f4f6;cursor:pointer"
-           onclick="closeSearchAndShowDetail('${m.id.replace(/'/g, '\\\'')}')">
-        <div style="font-family:monospace;font-weight:700;color:#0c4a6e">${m._displayId}</div>
-        <div style="font-size:12px;color:#374151;margin-top:2px">
-          ${escapeHtml(m.name || '')} / ${escapeHtml(m.date || '')}
-          ${room ? '/ ' + room.icon + ' ' + escapeHtml(room.name) : ''}
-        </div>
+           onclick="closeSearchAndShowDetail('${r.id.replace(/'/g, '\\\'')}')">
+        <div style="font-family:monospace;font-weight:700;color:#0c4a6e">${escapeHtml(s.displayId)}</div>
+        <div style="font-size:12px;color:#374151;margin-top:2px">${escapeHtml(r.name || '')} / ${escapeHtml(SV.periodLabel(s.startDate, s.endDate, s.overnight, s.nights))}</div>
+        <div style="font-size:12px;color:#374151;margin-top:2px">${escapeHtml(SV.roomsLabel(s.roomNames, s.unit))}</div>
         <div style="font-size:11px;color:#6b7280">${escapeHtml(planLabel)}</div>
       </div>`;
   }
@@ -1268,129 +1341,42 @@ function closeSearchAndShowDetail(resId) {
   showDetail(resId);
 }
 
-// ===== LocalStorage =====
-function loadReservations() {
-  let local = [];
+// ===== チェックインの印 =====
+// ★予約そのものは端末に残さない。残すと、取り消しや別の端末での変更が、開き直すまで表に出なくなる。
+//   残すのは「予約の内部ID＋部屋 → 付けた時刻」だけ（この端末だけの記録）。
+function loadCheckins() {
+  try { return SV.parseCheckins(localStorage.getItem(CHECKIN_KEY)); } catch (e) { return {}; }
+}
+function saveCheckins(marks) {
   try {
-    const data = localStorage.getItem(STORAGE_KEY);
-    if (data) local = JSON.parse(data);
-  } catch(e) {}
-  // GCalデータをマージ（IDで重複排除）
-  const seen = new Set(local.map(r => r.id));
-  const merged = [...local];
-  for (const r of GCAL_BOOKINGS) {
-    if (!seen.has(r.id)) merged.push(r);
+    localStorage.setItem(CHECKIN_KEY, JSON.stringify(marks));
+    return true;
+  } catch (e) {
+    console.error('checkin save failed', e);
+    return false;
   }
-  return merged;
 }
-function saveReservations(list) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
+function loadReservations() {
+  return SV ? SV.applyCheckins(GCAL_BOOKINGS, loadCheckins()) : [];
 }
 
-// 特定日 + 特定部屋のスロット占有マップを返す
-// { [hour]: { resId, planId, color, name, checkedIn } }
-function getSlotMap(roomId, ds, allRes) {
-  const map = {};
-  for (const res of allRes) {
-    if (res.roomId !== roomId) continue;
+// ===== その日その部屋の占有 =====
+// { [hour]: { resId, planId, color, name, checkedIn, carryover, staying, also } }（空きは null）
+// also は同じ1時間にいる、ほかの予約（同じ形の配列）。判定は assets/js/staff-view.js の roomDay。
+function getRoomDayMap(roomId, ds, allRes) {
+  const day = SV.roomDay(allRes, roomId, ds);
+  const toCell = info => {
+    const res = info.record;
     const plan = PLANS.find(p => p.id === res.planId);
-    // plan が見つからなくても slotsOverride があれば表示する（migrated_* 対応）
-    const resSlots = res.slotsOverride || (plan && Array.isArray(plan.slots) ? plan.slots : []);
-    if (resSlots.length === 0) continue;
-    const color = plan ? plan.color : '#94a3b8';
-
-    if (res.date === ds) {
-      // 宿泊系プラン判定: plan.slots/resSlots に 16以降と0-9両方含む or nights>0
-      const isStay = (plan && Array.isArray(plan.slots) && plan.slots.includes(16) && plan.slots.includes(0))
-                  || (resSlots.includes(16) && resSlots.includes(0))
-                  || (res.nights && res.nights > 0);
-      // チェックイン時刻を特定（slotsの先頭 or デフォルト16）
-      const ciHour = (plan && Array.isArray(plan.slots) && plan.slots.length > 0) ? plan.slots[0] : 16;
-      for (const s of resSlots) {
-        if (s >= 8 && s <= 21) {
-          if (isStay && s < ciHour) continue; // チェックイン前の翌朝スロットはcarryoverで表示
-          map[s] = { resId: res.id, planId: res.planId, color, name: res.name, checkedIn: res.checkedIn };
-        }
-      }
-    }
-  }
-  return map;
-}
-
-// 前日の宿泊が翌朝8-9に食い込むケースのマップ
-function getOvernightCarryover(roomId, ds, allRes) {
+    return {
+      resId: res.id, planId: res.planId, color: plan ? plan.color : '#94a3b8',
+      name: res.name, checkedIn: res.checkedIn, carryover: info.carryover, staying: info.staying,
+      also: info.also.map(toCell),
+    };
+  };
   const map = {};
-  // 前日を求める
-  const d = new Date(ds + 'T00:00:00');
-  d.setDate(d.getDate() - 1);
-  const prevDs = dateStr(d);
-
-  for (const res of allRes) {
-    if (res.roomId !== roomId || res.date !== prevDs) continue;
-    const plan = PLANS.find(p => p.id === res.planId);
-    const resSlots = res.slotsOverride || (plan && Array.isArray(plan.slots) ? plan.slots : []);
-    if (resSlots.length === 0) continue;
-    const color = plan ? plan.color : '#94a3b8';
-    // チェックイン時刻を特定（翌朝のチェックイン前の時間帯がcarryover）
-    const ciHour = (plan && Array.isArray(plan.slots) && plan.slots.length > 0) ? plan.slots[0] : 16;
-    for (const s of resSlots) {
-      if (s >= 8 && s < ciHour) {
-        map[s] = { resId: res.id, planId: res.planId, color, name: res.name, checkedIn: res.checkedIn, carryover: true };
-      }
-    }
-  }
+  for (const h of DISPLAY_HOURS) map[h] = day[h] ? toCell(day[h]) : null;
   return map;
-}
-
-// ===== ダミーデータ生成 =====
-function generateDummyData() {
-  const existing = loadReservations();
-  const today = dateStr(new Date());
-  if (existing.some(r => r.date === today)) return;
-
-  const d = new Date();
-  d.setDate(d.getDate() - 1);
-  const yesterday = dateStr(d);
-
-  const dummy = [
-    // 前日宿泊（翌朝8-9にかかる）
-    { id: 'r1', planId: 'stay_6', roomId: 'room_6_1', date: yesterday,
-      name: '\u5C71\u7530\u69D8', phone: '090-1234-5678', guests: 3, note: '',
-      checkedIn: true },
-    // 当日宿泊
-    { id: 'r2', planId: 'stay_6', roomId: 'room_6_2', date: today,
-      name: '\u7530\u4E2D\u69D8', phone: '090-2345-6789', guests: 2, note: '\u5B50\u9023\u308C',
-      checkedIn: false },
-    // 当日日帰り午前 - 27畳
-    { id: 'r3', planId: 'day_27_am', roomId: 'room_27', date: today,
-      name: '\u9234\u6728\u69D8', phone: '090-3456-7890', guests: 8, note: '\u7814\u4FEE\u5229\u7528',
-      checkedIn: true },
-    // テニス
-    { id: 'r4', planId: 'tennis', roomId: 'court_1', date: today,
-      name: '\u4F50\u85E4\u69D8', phone: '090-4567-8901', guests: 4, note: '',
-      slotsOverride: [9,10,11], checkedIn: false },
-    { id: 'r5', planId: 'tennis', roomId: 'court_3', date: today,
-      name: '\u4E2D\u6751\u69D8', phone: '090-5678-9012', guests: 2, note: '',
-      slotsOverride: [14,15], checkedIn: false },
-    // サウナ午後
-    { id: 'r6', planId: 'sauna_3', roomId: 'sauna', date: today,
-      name: '\u6E21\u8FBA\u69D8', phone: '090-6789-0123', guests: 6, note: '\u30BF\u30AA\u30EB6\u30BB\u30C3\u30C8',
-      checkedIn: false },
-    // みどりの広場 午前
-    { id: 'r7', planId: 'midori_am', roomId: 'midori', date: today,
-      name: '\u5C11\u5E74\u91CE\u7403\u30C1\u30FC\u30E0', phone: '090-7890-1234', guests: 25, note: '\u5927\u4F1A\u7DF4\u7FD2',
-      checkedIn: true },
-    // キャンプ
-    { id: 'r8', planId: 'camp_stay', roomId: 'camp_1', date: today,
-      name: '\u9AD8\u6A4B\u69D8', phone: '090-8901-2345', guests: 4, note: '\u30C6\u30F3\u30C82\u5F35',
-      checkedIn: false },
-    // 研修室 午後
-    { id: 'r9', planId: 'day_train_pm', roomId: 'room_train', date: today,
-      name: '(\u682A)\u677E\u5C71\u5546\u4E8B', phone: '089-123-4567', guests: 15, note: '\u4F01\u696D\u7814\u4FEE',
-      checkedIn: false },
-  ];
-
-  saveReservations([...existing, ...dummy]);
 }
 
 // ===== 日付ナビゲーション =====
@@ -1422,10 +1408,25 @@ function getPlansForRoom(roomId) {
 
 // ===== マトリクス描画 =====
 function render() {
-  document.getElementById('headerDate').textContent = formatDateDisplay(currentDate);
+  // 年も出す＝職員は何年先でも予約できるので、年の打ち間違いにここで気づけるようにする
+  document.getElementById('headerDate').innerHTML = `<small>${currentDate.getFullYear()}年</small>` + formatDateDisplay(currentDate);
   syncDateInput();
+  updateStaleBand();
+  const message = boardMessageHtml();
+  if (message !== null) {
+    document.getElementById('matrixHead').innerHTML = '';
+    document.getElementById('matrixBody').innerHTML = `<tr><td class="board-message">${message}</td></tr>`;
+    document.getElementById('dayBand').style.display = 'none';
+    for (const id of ['statReservations', 'statCheckedin', 'statAvailable']) document.getElementById(id).textContent = '–';
+    return;
+  }
   const ds = dateStr(currentDate);
   const allRes = loadReservations();
+  const notice = SV.dayNotice(BUSINESS_CAL, BUSINESS_CAL_OK, ds);
+  const dayBand = document.getElementById('dayBand');
+  dayBand.style.display = notice.text ? '' : 'none';
+  dayBand.className = 'day-band ' + notice.state;
+  dayBand.textContent = notice.text;
 
   // ヘッダー行
   const thead = document.getElementById('matrixHead');
@@ -1439,10 +1440,7 @@ function render() {
   // ボディ
   const tbody = document.getElementById('matrixBody');
   let bodyHtml = '';
-  let totalReservations = 0;
-  let totalCheckedIn = 0;
   let totalAvailable = 0;
-  const countedResIds = new Set();
 
   let lastBuilding = '';
 
@@ -1453,14 +1451,8 @@ function render() {
       bodyHtml += `<tr class="category-header"><td colspan="${HOUR_COUNT + 1}">${room.icon} ${room.building}</td></tr>`;
     }
 
-    // スロットマップ取得（当日 + 前日宿泊の食い込み）
-    const slotMap = getSlotMap(room.id, ds, allRes);
-    const carryMap = getOvernightCarryover(room.id, ds, allRes);
-    // マージ: 前日宿泊が優先（朝の時間帯）
-    const merged = {};
-    for (const h of DISPLAY_HOURS) {
-      merged[h] = carryMap[h] || slotMap[h] || null;
-    }
+    const merged = getRoomDayMap(room.id, ds, allRes);
+    const receivable = SV.receivableHours(PLANS, room.id);
 
     // 部屋の行を生成
     bodyHtml += '<tr>';
@@ -1473,30 +1465,34 @@ function render() {
       const info = merged[h];
 
       if (!info) {
-        if (isFacilityClosedAt(room.id, ds, h)) {
+        if (notice.state === 'closed') {
+          bodyHtml += `<td><div class="cell facility-closed" title="休館日です">休館</div></td>`;
+        } else if (isFacilityClosedAt(room.id, ds, h)) {
           // 休止設定中の枠（2026-08-02）。空きとしては数えず、斜線で潰して見分けられるようにする。
           // ★予約が入っている枠は上の分岐が先に当たる＝休止設定を後から入れても予約は隠れない。
           bodyHtml += `<td><div class="cell facility-closed" title="休止設定中（『休館・休止設定』で解除できます）">休止</div></td>`;
+        } else if (receivable && !receivable.includes(h)) {
+          bodyHtml += `<td><div class="cell closed" title="受付していない時間です"></div></td>`;
         } else {
           // 空きスロット
           totalAvailable++;
           bodyHtml += `<td><div class="cell available" style="font-size:0.6rem;opacity:0.7"></div></td>`;
         }
         i++;
+      } else if (info.also.length > 0) {
+        bodyHtml += '<td><div class="cell-split">' + [info, ...info.also].map(x =>
+          `<div class="block-cell${x.checkedIn ? ' checked-in' : ''}" style="background:${x.checkedIn ? 'var(--yellow)' : x.color};color:${x.checkedIn ? '#1a1a2e' : '#fff'}" onclick="showDetail('${x.resId}')"><span class="cell-name">${escapeHtml(x.name)}</span></div>`
+        ).join('') + '</div></td>';
+        i++;
       } else {
         // 予約あり - 同じresIdの連続スロットを探す
         const resId = info.resId;
-        if (!countedResIds.has(resId) && !info.carryover) {
-          countedResIds.add(resId);
-          totalReservations++;
-          if (info.checkedIn) totalCheckedIn++;
-        }
 
         let span = 1;
         while (i + span < DISPLAY_HOURS.length) {
           const nextH = DISPLAY_HOURS[i + span];
           const nextInfo = merged[nextH];
-          if (nextInfo && nextInfo.resId === resId) {
+          if (nextInfo && nextInfo.resId === resId && nextInfo.also.length === 0) {
             span++;
           } else {
             break;
@@ -1548,7 +1544,7 @@ function render() {
           if (s === midIndex && !info.carryover && span >= 3) {
             const plan = PLANS.find(p => p.id === info.planId);
             if (plan) {
-              label += `<span style="font-size:0.55rem;opacity:0.85;display:block">${plan.badge}</span>`;
+              label += `<span style="font-size:0.55rem;opacity:0.85;display:block">${info.staying ? '連泊中' : plan.badge}</span>`;
             }
           }
 
@@ -1563,25 +1559,34 @@ function render() {
   tbody.innerHTML = bodyHtml;
 
   // 統計更新
-  document.getElementById('statReservations').textContent = totalReservations;
-  document.getElementById('statCheckedin').textContent = totalCheckedIn;
+  const stats = SV.dayStats(allRes, ds);
+  document.getElementById('statReservations').textContent = stats.reservations;
+  document.getElementById('statCheckedin').textContent = stats.checkedIn;
   document.getElementById('statAvailable').textContent = totalAvailable;
-
-  // 日付入力のデフォルト
-  document.getElementById('addDate').value = ds;
+  // ★ここで予約追加の日付欄に触らない。render() は30秒ごとの更新でも走るので、
+  //   入力中の日付が表の日付へ戻り、違う日で登録される。
 }
 
 // ===== 予約詳細表示 =====
-function showDetail(resId) {
-  const all = loadReservations();
-  const res = all.find(r => r.id === resId);
-  if (!res) return;
+// 予約全体（1部屋ぶんの行でなく）の利用日・部屋を文にするための材料
+function reservationSummary(res) {
+  const roomIds = res.allRoomIds || [res.roomId];
+  const known = ROOMS.filter(r => roomIds.includes(r.id));
+  return {
+    startDate: res.date,
+    endDate: res.endDate,
+    nights: res.nights,
+    overnight: Object.keys(res.hoursByDate || {}).some(d => SV.isOvernightHours(res.hoursByDate[d])),
+    roomNames: known.length > 0 ? known.map(r => r.name) : roomIds,
+    unit: SV.roomUnit(roomIds),
+    displayId: SV.displayIdOf(res),
+    timeText: reservationTimeText(res),
+  };
+}
 
-  const plan = PLANS.find(p => p.id === res.planId);
-  const room = ROOMS.find(r => r.id === res.roomId);
-  document.getElementById('detailTitle').textContent =
-    `${room ? room.icon + ' ' + room.name : ''} - ${plan ? plan.name : ''}`;
-
+// 利用時間の文（詳細と、取り消しの確認で同じものを出す）
+function reservationTimeText(res) {
+  const plan = planForDisplay(res.planId, res.slotsOverride);
   // スロット情報の表示
   // チェックイン時刻（slots[0]）未満を翌日扱いとしてソート
   // 例: stay=16時開始→0-9も翌日 / camp=14時開始→0-12も翌日
@@ -1596,25 +1601,43 @@ function showDetail(resId) {
         const first = displaySlots[0];
         const last = displaySlots[displaySlots.length - 1];
         const lastEnd = (last + 1) % 24;
-        slotsText = `${first}:00 \u301C ${lastEnd === 0 ? 24 : lastEnd}:00`;
+        // 泊まりの終わりは別の日の朝。何も付けないと、同じ日の時刻に読める
+        const endDay = !SV.isOvernightHours(slots) ? ''
+          : SV.stayNights(res.date, res.endDate, res.nights) > 1 ? '最終日の' : '翌';
+        slotsText = `${first}:00 \u301C ${endDay}${lastEnd === 0 ? 24 : lastEnd}:00`;
       }
     }
     if ((plan.id === 'tennis_full' || plan.id === 'tennis_half') && Array.isArray(res.tennisTimes) && res.tennisTimes.length > 0) {
-      slotsText = formatTennisTimeRanges(res.tennisTimes);
+      slotsText = SV.tennisRanges(res.tennisTimes);
     } else if (plan.slots === 'hourly' && res.slotsOverride) {
-      const sorted = [...res.slotsOverride].sort((a, b) => a - b);
-      slotsText = `${sorted[0]}:00 \u301C ${sorted[sorted.length - 1] + 1}:00`;
+      slotsText = SV.hourRanges(res.slotsOverride);
     }
+    // 時間帯が決まっているプランは、在庫の「時」でなく実際の利用時間を出す
+    slotsText = SV.planTimeLabel(res.planId, res.slotsOverride) || slotsText;
   }
+  return slotsText;
+}
+
+let DETAIL_SHOWN = null; // 開いている詳細 { origId, roomId, text（開いた時の予約の中身） }
+
+function showDetail(resId) {
+  const res = loadReservations().find(r => r.id === resId);
+  if (!res) return;
+
+  const plan = planForDisplay(res.planId, res.slotsOverride);
+  const room = ROOMS.find(r => r.id === res.roomId);
+  document.getElementById('detailTitle').textContent =
+    `${room ? room.icon + ' ' + room.name : ''} - ${plan ? plan.name : ''}`;
 
   // \u4F4F\u6240\u8868\u793A\u7528\uFF08\u90F5\u4FBF\u756A\u53F7 + \u4F4F\u6240\uFF09
   const zipPart = res.zip ? '\u3012' + res.zip + ' ' : '';
   const addrFull = (zipPart + (res.address1 || '') + (res.address2 ? ' ' + res.address2 : '')).trim();
 
-  // \u4E88\u7D04\u756A\u53F7\u8868\u793A\uFF08displayId \u512A\u5148\u30FB\u65E2\u5B58\u4E88\u7D04\u306F Auto ID \u5148\u982D6\u6587\u5B57\u3067\u4EE3\u66FF\uFF09
-  const displayId = res.displayId || (res.id ? 'F-' + String(res.id).substring(0, 6).toUpperCase() : '');
+  const summary = reservationSummary(res);
   let html = `
-    <div class="detail-row" style="background:#f0f9ff;margin:4px -16px;padding:8px 16px;border-radius:8px"><span class="label" style="color:#0369a1">\u4E88\u7D04\u756A\u53F7</span><span class="value" style="font-family:monospace;font-weight:700;color:#0c4a6e">${escapeHtml(displayId)}</span></div>
+    <div class="detail-row"><span class="label">利用日</span><span class="value" style="font-weight:700">${escapeHtml(SV.periodLabel(summary.startDate, summary.endDate, summary.overnight, summary.nights))}</span></div>
+    <div class="detail-row"><span class="label">施設</span><span class="value" style="font-weight:700">${escapeHtml(SV.roomsLabel(summary.roomNames, summary.unit))}</span></div>
+    <div class="detail-row" style="background:#f0f9ff;margin:4px -16px;padding:8px 16px;border-radius:8px"><span class="label" style="color:#0369a1">\u4E88\u7D04\u756A\u53F7</span><span class="value" style="font-family:monospace;font-weight:700;color:#0c4a6e">${escapeHtml(summary.displayId)}</span></div>
     <div class="detail-row"><span class="label">\u4E88\u7D04\u8005</span><span class="value">${escapeHtml(res.name)}</span></div>
     ${res.kana ? `<div class="detail-row"><span class="label">\u30D5\u30EA\u30AC\u30CA</span><span class="value">${escapeHtml(res.kana)}</span></div>` : ''}
     <div class="detail-row"><span class="label">\u96FB\u8A71\u756A\u53F7</span><span class="value"><a href="tel:${escapeHtml(res.phone)}" style="color:var(--navy)">${escapeHtml(res.phone)}</a></span></div>
@@ -1622,15 +1645,13 @@ function showDetail(resId) {
     <div class="detail-row"><span class="label">\u30E1\u30FC\u30EB</span><span class="value">${res.email ? escapeHtml(res.email) : '\u2014'}</span></div>
     ${res.saunaVisit ? `<div class="detail-row"><span class="label">利用回数</span><span class="value">${escapeHtml(SAUNA_VISIT_LABELS[res.saunaVisit] || '')}</span></div>` : ''}
     <div class="detail-row"><span class="label">\u30D7\u30E9\u30F3</span><span class="value">${plan ? plan.badge + ' ' + plan.name : '-'}</span></div>
-    <div class="detail-row"><span class="label">\u6642\u9593</span><span class="value">${slotsText || '-'}</span></div>
+    <div class="detail-row"><span class="label">\u6642\u9593</span><span class="value">${summary.timeText || '-'}</span></div>
     ${res.isCamp ? `
-      <div class="detail-row"><span class="label">\u533A\u753B\u6570</span><span class="value">${escapeHtml(safeStoredInteger((res.campRoomIds && res.campRoomIds.length) || res.guestCount, 1, 8, 1))}\u533A\u753B</span></div>
+      <div class="detail-row"><span class="label">\u533A\u753B\u6570</span><span class="value">${res.party.sites ? res.party.sites + '\u533A\u753B' : '\u2014'}</span></div>
       <div class="detail-row"><span class="label">\u3054\u5229\u7528\u533A\u753B</span><span class="value">${(res.campRoomIds && res.campRoomIds.length > 0 ? res.campRoomIds.slice().sort().map(rid => '\u533A\u753B' + ['\u2460','\u2461','\u2462','\u2463','\u2464','\u2465','\u2466','\u2467'][parseInt(rid.split('_')[1], 10) - 1]).join('\u30FB') : '\u2014')}</span></div>
-      <div class="detail-row"><span class="label">\u6CCA\u6570</span><span class="value">${escapeHtml(safeStoredInteger(res.nights, 1, 14, 1))}\u6CCA</span></div>
-    ` : `
-      <div class="detail-row"><span class="label">\u4EBA\u6570</span><span class="value">${escapeHtml(safeStoredInteger(res.guests, 1, 150, 1))}\u540D</span></div>
-    `}
-    <div class="detail-row" style="background:#fff8e1;margin:4px -16px;padding:12px 16px;border-radius:8px"><span class="label" style="color:#b45309;font-weight:700">\u3054\u8acb\u6c42\u91d1\u984d</span><span class="value" style="color:#dc2626;font-weight:800;font-size:1.15rem">${typeof res.pricingTotal === 'number' ? res.pricingTotal.toLocaleString() + '\u5186' : '\u2014'}</span></div>
+    ` : ''}
+    <div class="detail-row"><span class="label">\u4EBA\u6570</span><span class="value">${escapeHtml(res.peopleText)}</span></div>
+    <div class="detail-row" style="background:#fff8e1;margin:4px -16px;padding:12px 16px;border-radius:8px"><span class="label" style="color:#b45309;font-weight:700">\u3054\u8acb\u6c42\u91d1\u984d</span><span class="value" style="color:#dc2626;font-weight:800;font-size:1.15rem">${typeof res.pricingTotal === 'number' ? res.pricingTotal.toLocaleString() + '\u5186' : '\u2014'}${res.pricingNote ? `<div style="font-size:0.8rem;font-weight:600;color:#92400e">${escapeHtml(res.pricingNote)}</div>` : ''}</span></div>
     <div class="detail-row"><span class="label">\u6599\u91D1\u4F53\u7CFB</span><span class="value" style="font-size:0.85rem;color:#666">${plan ? plan.price : '-'}</span></div>
     <div class="detail-row"><span class="label">\u5099\u8003</span><span class="value">${escapeHtml(res.note) || '---'}</span></div>
     <div class="detail-row"><span class="label">\u304A\u652F\u6255\u3044</span><span class="value">${paymentStatusLabel(res.paymentStatus)}</span></div>
@@ -1641,6 +1662,7 @@ function showDetail(resId) {
   } else {
     html += `<button class="checkin-btn do-checkin" onclick="toggleCheckin('${res.id}')">\u30C1\u30A7\u30C3\u30AF\u30A4\u30F3\u3059\u308B</button>`;
   }
+  html += '<div style="font-size:0.75rem;color:#6b7280;margin-top:4px;text-align:center">チェックインの印はこの端末だけに残ります</div>';
 
   // === 予約内容の修正ボタン（2026-08-25 運営要望⑧） ===
   const _editId = res._origId || res.id;
@@ -1667,31 +1689,79 @@ function showDetail(resId) {
   // \u9867\u5BA2\u540D\u3092 onclick \u306E JS \u6587\u5B57\u5217\u306B\u57CB\u3081\u308B\u306E\u306F XSS/\u6587\u5B57\u5217\u7834\u58CA\u306E\u6E29\u5E8A\u306E\u305F\u3081 id \u3060\u3051\u6E21\u3057\u3001
   // \u540D\u524D\u306F\u30CF\u30F3\u30C9\u30E9\u5185\u3067\u5F15\u304F\uFF082026-07-19 \u81EA\u5DF1\u30EC\u30D3\u30E5\u30FC #4\u30FB\u30C6\u30CB\u30B9\u753B\u9762\u3068\u540C\u578B\u306B\u7D71\u4E00\uFF09
   const cancelId = res._origId || res.id;
-  html += `<button class="checkin-btn" style="background:#fef2f2;color:#dc2626;border:1px solid #fecaca;margin-top:8px" onclick="cancelReservationApi('${cancelId}')">\u3053\u306E\u4E88\u7D04\u3092\u30AD\u30E3\u30F3\u30BB\u30EB</button>`;
+  html += `<button class="checkin-btn" style="background:#fef2f2;color:#dc2626;border:1px solid #fecaca;margin-top:8px" id="detailCancelBtn" onclick="cancelReservationApi('${cancelId}')">\u3053\u306E\u4E88\u7D04\u3092\u30AD\u30E3\u30F3\u30BB\u30EB</button>`;
 
   document.getElementById('detailContent').innerHTML = html;
+  // 前に開いた予約で下まで送ったままだと、一番上の利用日・施設が見えない
+  document.getElementById('detailSheet').scrollTop = 0;
   document.getElementById('detailOverlay').classList.add('show');
   document.getElementById('detailSheet').classList.add('show');
+  DETAIL_SHOWN = { origId: res._origId, roomId: res.roomId, text: detailFingerprint(res) };
+}
+
+// チェックインの印はこの端末だけの記録なので、「ほかの端末で変わったか」には入れない
+function detailFingerprint(res) {
+  return JSON.stringify({ ...res, checkedIn: null });
+}
+
+// 開いたままの詳細を、更新後の一覧に合わせる。
+// ★中身が同じなら触らない＝30秒ごとの更新で、開いている変更履歴やスクロールの位置を消さない。
+function syncOpenDetail() {
+  if (!DETAIL_SHOWN) return;
+  const rows = GCAL_BOOKINGS.filter(r => r._origId === DETAIL_SHOWN.origId);
+  if (rows.length === 0) {
+    closeDetail();
+    showToast('この予約は取り消されました', 6000);
+    return;
+  }
+  const res = rows.find(r => r.roomId === DETAIL_SHOWN.roomId) || rows[0]; // 部屋ごと入れ替わった時は1部屋目
+  if (detailFingerprint(res) === DETAIL_SHOWN.text) return;
+  showDetail(res.id);
+  showToast('ほかの端末で変更されました', 6000);
 }
 
 function closeDetail() {
   document.getElementById('detailOverlay').classList.remove('show');
   document.getElementById('detailSheet').classList.remove('show');
+  DETAIL_SHOWN = null;
+}
+// 送信が終わった時に閉じる。待っている間に別の予約を開いていたら、そちらは閉じない。
+function closeDetailOf(origId) {
+  if (DETAIL_SHOWN && DETAIL_SHOWN.origId === origId) closeDetail();
+}
+
+// ===== 2度押しの止め（修正・区画変更・取り消し）=====
+// 押した予約の送信が終わるまで、同じ操作を受けない。key は「操作:予約の内部ID」＝ほかの予約の操作は待たせない。
+const SENDING = new Set();
+async function sendOnce(key, btnId, send) {
+  if (SENDING.has(key)) { showToast('先ほどの操作を送っています。少しお待ちください'); return; }
+  const btn = document.getElementById(btnId);
+  SENDING.add(key);
+  if (btn) btn.disabled = true;
+  try {
+    await send();
+  } finally {
+    SENDING.delete(key);
+    if (btn) btn.disabled = false;
+  }
 }
 
 // ===== 予約キャンセル（API） =====
-async function cancelReservationApi(resId, name) {
-  // 名前は id から引く（onclick へ生の顧客名を渡さない・2026-07-19）。互換のため引数 name も残す
-  if (!name) {
-    const found = loadReservations().find(r => (r._origId || r.id) === resId || r.id === resId);
-    name = found && found.name;
-  }
-  const ok = confirm(`${name || 'この予約'}\u3092\u30AD\u30E3\u30F3\u30BB\u30EB\u3057\u3066\u3082\u3088\u308D\u3057\u3044\u3067\u3059\u304B\uFF1F\n\n\u30B9\u30ED\u30C3\u30C8\u306F\u4ED6\u306E\u4E88\u7D04\u306B\u958B\u653E\u3055\u308C\u307E\u3059\u3002`);
+function cancelReservationApi(resId) {
+  return sendOnce('cancel:' + resId, 'detailCancelBtn', () => confirmAndCancel(resId));
+}
+async function confirmAndCancel(resId) {
+  // 氏名などは id から引く（onclick へ生の顧客名を渡さない・2026-07-19）
+  const found = loadReservations().find(r => (r._origId || r.id) === resId);
+  if (!found) { showToast('予約が見つかりません'); return; }
+  const ok = confirm(SV.cancelConfirmText({
+    ...reservationSummary(found), name: found.name, hasEmail: !!found.email,
+  }));
   if (!ok) return;
   try {
-    const res = await fetch(API_BASE + '/cancelReservation', {
+    const res = await staffFetch('/cancelReservation', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...(await getAuthHeader()) },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: resId }),
     });
     if (!res.ok) {
@@ -1699,12 +1769,15 @@ async function cancelReservationApi(resId, name) {
       showToast('\u30AD\u30E3\u30F3\u30BB\u30EB\u5931\u6557: ' + (data.error || res.status));
       return;
     }
-    closeDetail();
+    closeDetailOf(resId);
     await loadGcalData();
     showToast('\u30AD\u30E3\u30F3\u30BB\u30EB\u3057\u307E\u3057\u305F');
   } catch (e) {
     console.error('cancel error', e);
-    showToast('\u901A\u4FE1\u30A8\u30E9\u30FC');
+    if (isLoginExpired(e)) { showToast(networkErrorText(e)); return; }
+    // 返事が届かなかっただけで、取り消しは済んでいるかもしれない
+    showToast('取り消せたか確認できません。表を読み直します', 6000);
+    await loadGcalData();
   }
 }
 
@@ -1717,9 +1790,6 @@ async function cancelReservationApi(resId, name) {
 // ★変えられないもの：日時・プラン・部屋・区画。在庫（slots）の取り直しが必要で、
 //   updateReservation はスロットを触らない。日程変更は「キャンセル→新規予約」で行う。
 //   キャンプの区画だけは専用の changeCampSites があるので従来どおりそちらを使う。
-// ★保存後は localStorage のスナップショットの**該当1件だけ**を書き換える（全消し禁止）。
-//   チェックインはサーバへ送られず localStorage にしか無いので、全消しすると端末の
-//   チェックイン記録が消える。放置すると loadReservations() が古い値を先に返す。
 // お支払いの状況を職員が記録するための欄（2026-08-25 要望⑧で初めて画面に出した）。
 // ★システムは新規予約に必ず「現地でのお支払い・未入金」を記録しているが、これまで
 //   どの画面にも出しておらず、実際に払われたかどうかは誰も更新していなかった。
@@ -1739,11 +1809,7 @@ function paymentStatusLabel(value) {
 let _editContext = null;
 
 function openEditModal(resId) {
-  // ★API 由来（GCAL_BOOKINGS・30秒ごとに更新）を先に引く。loadReservations() は localStorage の
-  //   スナップショットを優先するため、他の端末が直した内容が古いまま出る（2026-08-26 レビュー指摘）。
-  const fresh = (typeof GCAL_BOOKINGS !== 'undefined' && Array.isArray(GCAL_BOOKINGS)) ? GCAL_BOOKINGS : [];
-  const list = fresh.concat(loadReservations());
-  const res = list.find(r => (r._origId || r.id) === resId) || list.find(r => r.id === resId);
+  const res = loadReservations().find(r => (r._origId || r.id) === resId);
   if (!res) { showToast('予約が見つかりません'); return; }
   _editContext = {
     id: resId,
@@ -1779,7 +1845,7 @@ function openEditModal(resId) {
   html += '<div class="form-group"><label>備考</label><textarea id="editNote" rows="4" maxlength="500">' + escapeHtml(b.note) + '</textarea></div>';
   html += '<div style="display:flex;gap:8px;margin-top:12px">';
   html += '<button class="btn-submit" style="flex:1;background:#f3f4f6;color:#374151" onclick="closeEditModal()">キャンセル</button>';
-  html += '<button class="btn-submit" style="flex:2" onclick="saveEdit()">保存する</button>';
+  html += '<button class="btn-submit" style="flex:2" id="editSaveBtn" onclick="saveEdit()">保存する</button>';
   html += '</div>';
   document.getElementById('editContent').innerHTML = html;
   document.getElementById('editOverlay').classList.add('show');
@@ -1791,20 +1857,6 @@ function closeEditModal() {
   document.getElementById('editSheet').classList.remove('show');
   _editContext = null;
 }
-
-// 更新エラーコード → 職員向けの日本語
-const EDIT_ERROR_MESSAGES = {
-  invalid_customer_name: 'お名前は50文字以内で入力してください',
-  invalid_customer_kana: 'フリガナは50文字以内で入力してください',
-  invalid_customer_phone: '電話番号は20文字以内で入力してください',
-  invalid_customer_email: 'メールアドレスの形式を確認してください',
-  invalid_customer_zip: '郵便番号は10文字以内で入力してください',
-  invalid_customer_address1: '住所は100文字以内で入力してください',
-  invalid_customer_address2: '番地・建物名は100文字以内で入力してください',
-  invalid_note: '備考は500文字以内で入力してください',
-  no_updatable_fields: '変更された項目がありません',
-  not_found: 'この予約は見つかりませんでした（既に削除済みの可能性）',
-};
 
 async function saveEdit() {
   const ctx = _editContext;
@@ -1836,48 +1888,29 @@ async function saveEdit() {
     return;
   }
 
+  await sendOnce('edit:' + ctx.id, 'editSaveBtn', () => sendEdit(ctx, body));
+}
+
+async function sendEdit(ctx, body) {
   try {
-    const res = await fetch(API_BASE + '/updateReservation', {
+    const res = await staffFetch('/updateReservation', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...(await getAuthHeader()) },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
-      const msg = EDIT_ERROR_MESSAGES[data.error] || ('保存失敗: ' + (data.error || res.status));
-      showToast(msg, 6000);
+      showToast(SV.apiErrorText(data.error) || ('保存失敗: ' + (data.error || res.status)), 6000);
       return;
     }
-    // ★localStorage のスナップショットは**消さずに、直した1件だけを書き換える**。
-    //   チェックイン（toggleCheckin）はサーバへ送られず localStorage にしか無いので、
-    //   ここで全消しすると「その端末のチェックイン済みマークが全部消える」。
-    //   一方で放置すると loadReservations() が古い値を先に返し、直した内容が画面に出ない。
-    //   よって該当レコードだけを上書きする（キャンプは部屋ごとに行が割れるので全行）。
-    try {
-      const snapshot = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
-      let touched = false;
-      for (const r of snapshot) {
-        if ((r._origId || r.id) !== ctx.id) continue;
-        r.name = after.name;
-        r.kana = after.kana;
-        r.phone = after.phone;
-        r.email = after.email;
-        r.zip = after.zip;
-        r.address1 = after.address1;
-        r.address2 = after.address2;
-        r.note = after.note;
-        r.paymentStatus = after.paymentStatus;
-        touched = true;
-      }
-      if (touched) saveReservations(snapshot);
-    } catch (e) { /* スナップショットが壊れていても保存自体は成功しているので握りつぶす */ }
-    closeEditModal();
-    closeDetail();
+    // 待っている間に別の予約の修正を開いていたら、打ちかけの内容ごと閉じない
+    if (_editContext === ctx) closeEditModal();
+    closeDetailOf(ctx.id);
     await loadGcalData();
     showToast('保存しました');
   } catch (e) {
     console.error('update error', e);
-    showToast('通信エラー');
+    showToast(networkErrorText(e));
   }
 }
 
@@ -1890,9 +1923,7 @@ async function openCampChangeModal(resId, currentCsv, startDate, nights) {
   try {
     const current = (currentCsv || '').split(',').filter(Boolean);
     _campChangeContext = { resId, current, selected: current.slice(), startDate, nights };
-    const occupied = computeCampOccupancyExcluding(resId, startDate, nights);
-    console.log('[changeCamp] occupied:', Array.from(occupied));
-    renderCampChangeModal(occupied);
+    renderCampChangeModal();
     const ov = document.getElementById('campChangeOverlay');
     const sh = document.getElementById('campChangeSheet');
     if (!ov || !sh) {
@@ -1909,48 +1940,30 @@ async function openCampChangeModal(resId, currentCsv, startDate, nights) {
   }
 }
 
-// 指定期間（startDate 〜 +nights）に他予約が占有している camp_N を返す
-function computeCampOccupancyExcluding(excludeResId, startDate, nights) {
-  const dates = [];
-  const start = new Date(startDate + 'T00:00:00');
-  for (let i = 0; i < nights; i++) {
-    const d = new Date(start);
-    d.setDate(d.getDate() + i);
-    dates.push(d.toISOString().slice(0, 10));
-  }
-  const occupied = new Set();
-  for (const r of GCAL_BOOKINGS || []) {
-    if (r.id === excludeResId) continue;
-    if (r.status === 'cancelled') continue;
-    const slots = Array.isArray(r.slots) ? r.slots : [];
-    for (const k of slots) {
-      const parts = k.split('|');
-      if (parts.length !== 3) continue;
-      const roomId = parts[0];
-      const date = parts[1];
-      if (!roomId.startsWith('camp_')) continue;
-      if (dates.includes(date)) occupied.add(roomId);
-    }
-  }
-  return occupied;
-}
-
-function renderCampChangeModal(occupied) {
+function renderCampChangeModal() {
   const ctx = _campChangeContext;
   if (!ctx) return;
+  const own = GCAL_BOOKINGS.find(r => r._origId === ctx.resId);
+  const endDate = own ? own.endDate : '';
+  const siteIds = PLANS.find(p => p.id === 'camp_stay').rooms;
+  const occupied = new Set(SV.campSitesTakenByOthers(GCAL_BOOKINGS, ctx.resId));
+  const stopped = new Set(SV.campSitesStopped(GCAL_BOOKINGS, ctx.resId, siteIds, isFacilityClosedAt, endDate));
   let html = '<h2>キャンプ区画を変更</h2>';
-  html += `<p style="font-size:13px;color:#6b7280;margin-bottom:8px">対象期間：${ctx.startDate} 〜 ${ctx.nights}泊</p>`;
+  html += `<p style="font-size:13px;color:#6b7280;margin-bottom:8px">対象期間：${escapeHtml(SV.periodLabel(ctx.startDate, endDate, true, ctx.nights))}</p>`;
   html += `<p style="font-size:13px;margin-bottom:12px">現在：<strong>${ctx.current.map(idToLabel).join('・') || '—'}</strong></p>`;
   html += '<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:12px">';
-  for (let i = 1; i <= 8; i++) {
-    const cid = 'camp_' + i;
+  for (const cid of siteIds) {
     const label = idToLabel(cid);
     const isSelected = ctx.selected.includes(cid);
     const isOccupied = occupied.has(cid);
+    const isStopped = stopped.has(cid);
     let bg, color, border, cursor, badge = '';
     if (isSelected) {
       bg = '#059669'; color = '#fff'; border = '#047857'; cursor = 'pointer';
-      badge = '<div style="font-size:10px;font-weight:400">選択中</div>';
+      badge = `<div style="font-size:10px;font-weight:400">選択中${isStopped ? '（休止中）' : ''}</div>`;
+    } else if (isStopped) {
+      bg = '#e5e7eb'; color = '#4b5563'; border = '#d1d5db'; cursor = 'not-allowed';
+      badge = '<div style="font-size:10px;font-weight:400">休止中</div>';
     } else if (isOccupied) {
       bg = '#fef2f2'; color = '#dc2626'; border = '#fecaca'; cursor = 'not-allowed';
       badge = '<div style="font-size:10px;font-weight:400">他予約あり</div>';
@@ -1958,7 +1971,8 @@ function renderCampChangeModal(occupied) {
       bg = '#fff'; color = '#1f2937'; border = '#d1d5db'; cursor = 'pointer';
       badge = '<div style="font-size:10px;font-weight:400;color:#6b7280">空き</div>';
     }
-    const onclick = isOccupied ? '' : `onclick="toggleCampChangeSite('${cid}')"`;
+    // 選択中の区画は、いつでも外せるようにする
+    const onclick = ((isOccupied || isStopped) && !isSelected) ? '' : `onclick="toggleCampChangeSite('${cid}')"`;
     html += `<button type="button" ${onclick} style="padding:14px 4px;background:${bg};color:${color};border:2px solid ${border};border-radius:8px;font-size:18px;font-weight:700;cursor:${cursor};min-height:60px">`;
     html += `<div>${label}</div>${badge}</button>`;
   }
@@ -1966,7 +1980,7 @@ function renderCampChangeModal(occupied) {
   html += `<p style="font-size:13px;color:#374151;margin-bottom:8px">変更後：<strong>${ctx.selected.map(idToLabel).join('・') || '未選択'}</strong>（${ctx.selected.length}区画）</p>`;
   html += '<div class="form-actions">';
   html += '<button class="btn-cancel" onclick="closeCampChangeModal()">キャンセル</button>';
-  html += '<button class="btn-submit" onclick="saveCampChange()">変更を保存</button>';
+  html += '<button class="btn-submit" id="campSaveBtn" onclick="saveCampChange()">変更を保存</button>';
   html += '</div>';
   document.getElementById('campChangeContent').innerHTML = html;
 }
@@ -1986,8 +2000,7 @@ function toggleCampChangeSite(cid) {
   } else {
     ctx.selected.splice(idx, 1);
   }
-  const occupied = computeCampOccupancyExcluding(ctx.resId, ctx.startDate, ctx.nights);
-  renderCampChangeModal(occupied);
+  renderCampChangeModal();
 }
 
 function closeCampChangeModal() {
@@ -2011,30 +2024,41 @@ async function saveCampChange() {
     closeCampChangeModal();
     return;
   }
+  await sendOnce('camp:' + ctx.resId, 'campSaveBtn', () => sendCampChange(ctx));
+}
+
+async function sendCampChange(ctx) {
+  // 送る前に控える＝返事を待つ間に一覧が更新されると、変更後の金額に置き換わる
+  const own = GCAL_BOOKINGS.find(r => r._origId === ctx.resId);
+  const totalBefore = own ? own.pricingTotal : null;
   try {
-    const res = await fetch(API_BASE + '/changeCampSites', {
+    const res = await staffFetch('/changeCampSites', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...(await getAuthHeader()) },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: ctx.resId, newCampSites: ctx.selected }),
     });
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       if (data.error === 'slot_conflict') {
-        showToast('他予約と重複しています：' + (data.conflicts || []).join(','));
+        showToast('他予約と重複しています：'
+          + [...new Set((data.conflicts || []).map(k => idToLabel(String(k).split('|')[0])))].join('・'));
       } else {
-        // サーバは camp_sites_too_many_slots / facility_closed 等で日本語の detail を返す。
-        // コードだけ出すと「何をすればいいか」が伝わらない（2026-08-26 レビュー指摘）。
-        showToast((typeof data.detail === 'string' && data.detail) ? data.detail : apiErrorMessage(data.error, res.status), 8000);
+        // 表にあるコードは日本語の案内を先に出す（facility_closed の detail は「camp_2|2027-01-14|14」という記号）。
+        // 表に無い camp_sites_too_many_slots 等は、サーバが日本語の detail を返す（2026-08-26 レビュー指摘）。
+        showToast(SV.apiErrorText(data.error)
+          || (typeof data.detail === 'string' && data.detail) || apiErrorMessage(data.error, res.status), 8000);
       }
       return;
     }
-    showToast('区画を変更しました');
-    closeCampChangeModal();
-    closeDetail();
+    const data = await res.json().catch(() => ({}));
+    const text = SV.campChangedText(totalBefore, data.total);
+    showToast(text, text.includes('請求額') ? 10000 : undefined);
+    if (_campChangeContext === ctx) closeCampChangeModal();
+    closeDetailOf(ctx.resId);
     await loadGcalData();
   } catch (e) {
     console.error('change camp sites error', e);
-    showToast('通信エラー');
+    showToast(networkErrorText(e));
   }
 }
 
@@ -2044,9 +2068,7 @@ async function loadAuditLog(resId) {
   if (!area) return;
   area.innerHTML = '<div style="font-size:12px;color:#6b7280">読込中…</div>';
   try {
-    const res = await fetch(API_BASE + '/listAuditLog?id=' + encodeURIComponent(resId), {
-      headers: await getAuthHeader(),
-    });
+    const res = await staffFetch('/listAuditLog?id=' + encodeURIComponent(resId));
     if (!res.ok) {
       area.innerHTML = '<div style="font-size:12px;color:#dc2626">履歴の取得に失敗しました</div>';
       return;
@@ -2057,6 +2079,12 @@ async function loadAuditLog(resId) {
       area.innerHTML = '<div style="font-size:12px;color:#6b7280">変更履歴はありません</div>';
       return;
     }
+    const auditNames = {
+      plan: id => { const p = planForDisplay(id, []); return p ? p.name : (id || ''); },
+      room: id => (ROOMS.find(r => r.id === (id === 'sauna_share' ? 'sauna' : id)) || { name: id }).name,
+      visit: v => SAUNA_VISIT_LABELS[v] || '',
+      payment: v => (PAYMENT_STATUS_OPTIONS.find(o => o.value === (v || '')) || { label: String(v) }).label,
+    };
     let html = '<div style="font-size:13px;font-weight:700;margin-bottom:6px">変更履歴（' + logs.length + '件）</div>';
     html += '<div style="background:#f9fafb;border:1px solid #e5e7eb;border-radius:8px;padding:10px">';
     for (const lg of logs) {
@@ -2064,20 +2092,8 @@ async function loadAuditLog(resId) {
       html += '<div style="border-bottom:1px solid #e5e7eb;padding:6px 0;font-size:12px">';
       html += '<div style="color:#374151;font-weight:600">' + dt + '</div>';
       html += '<div style="color:#6b7280">担当：' + escapeHtml(lg.actor || '—') + '</div>';
-      if (lg.action === 'change_camp_sites' && lg.before && lg.after) {
-        const beforeLbl = (lg.before.roomIds || []).map(idToLabel).join('・');
-        const afterLbl = (lg.after.roomIds || []).map(idToLabel).join('・');
-        html += '<div style="color:#1f2937">区画変更：<strong>' + beforeLbl + '</strong> → <strong>' + afterLbl + '</strong></div>';
-      } else if (lg.action === 'rebook' && lg.before && lg.after) {
-        // 日時・施設・プランの入れ替え（2026-12-03）。プラン名が引けない時はIDのまま出す。
-        const rbLabel = (x) => {
-          const pl = PLANS.find(p => p.id === x.planId);
-          const dates = (x.startDate || '') + (x.endDate && x.endDate !== x.startDate ? '〜' + x.endDate : '');
-          return dates + ' ' + (pl ? pl.name : (x.planId === 'plan_sauna_futami' ? '貸切サウナ（ふたみの日）' : (x.planId || '')));
-        };
-        html += '<div style="color:#1f2937">日時・施設・プランの変更：<strong>' + escapeHtml(rbLabel(lg.before)) + '</strong> → <strong>' + escapeHtml(rbLabel(lg.after)) + '</strong></div>';
-      } else {
-        html += '<div style="color:#1f2937">' + escapeHtml(lg.action || '') + '</div>';
+      for (const line of SV.auditLines(lg, auditNames)) {
+        html += '<div style="color:#1f2937;overflow-wrap:anywhere">' + escapeHtml(line) + '</div>';
       }
       html += '</div>';
     }
@@ -2085,28 +2101,45 @@ async function loadAuditLog(resId) {
     area.innerHTML = html;
   } catch (e) {
     console.error('audit log error', e);
-    area.innerHTML = '<div style="font-size:12px;color:#dc2626">通信エラー</div>';
+    area.innerHTML = '<div style="font-size:12px;color:#dc2626">' + networkErrorText(e) + '</div>';
   }
 }
 
 // ===== チェックイン切り替え =====
 function toggleCheckin(resId) {
-  const all = loadReservations();
-  const res = all.find(r => r.id === resId);
+  const res = loadReservations().find(r => r.id === resId);
   if (!res) return;
-  res.checkedIn = !res.checkedIn;
-  saveReservations(all);
+  const on = !res.checkedIn;
+  // 別の日を見ている時の押し間違い。印は当日まで残り、来ていない予約が「済み」に見える
+  if (on && !SV.isUsedOn(res, dateStr(new Date()))
+    && !confirm('利用日は' + SV.dateLabel(res.date) + 'です。チェックインにしますか？')) return;
+  const marks = loadCheckins();
+  if (on) marks[SV.checkinKey(res)] = Date.now();
+  else delete marks[SV.checkinKey(res)];
+  if (!saveCheckins(marks)) {
+    showToast('この端末に記録できませんでした。ブラウザの保存の設定か空き容量をご確認ください', 6000);
+    return;
+  }
   closeDetail();
   render();
-  showToast(res.checkedIn ? '\u30C1\u30A7\u30C3\u30AF\u30A4\u30F3\u3057\u307E\u3057\u305F' : '\u30C1\u30A7\u30C3\u30AF\u30A4\u30F3\u3092\u53D6\u6D88\u3057\u307E\u3057\u305F');
+  showToast(on ? 'チェックインしました' : 'チェックインを取消しました');
 }
 
 // ===== 予約追加フォーム =====
 let selectedPlanId = null;
 let selectedRoomId = null;
 let selectedHourSlots = [];
+let ADD_FUTAMI_SHOWN = false; // フォームに「ふたみの日」の料金と人数を出しているか（null＝分からないまま開いている）
+let ADD_SUBMITTING = false;
+let ADD_ATTEMPT = null; // 登録できたか分からない送信が残っている間だけ持つ（冪等キーと送った中身の指紋）
+let ADD_SENT_DATES = []; // その間に送った利用日（日付を直して送り直すと2つになる。どちらで登録されたかは分からない）
+let ADD_ZIP_SEQ = 0;    // 住所検索の番号。フォームを開き直すか、次の検索をすると進む
 
 function openAddForm() {
+  if (!SV) { showToast(BOARD_NOT_LOADED); return; }
+  if (ADD_SUBMITTING) { showToast('先ほどの予約を登録しています。少しお待ちください'); return; }
+  ADD_ATTEMPT = null;
+  ADD_ZIP_SEQ++;
   selectedPlanId = null;
   selectedRoomId = null;
   selectedHourSlots = [];
@@ -2129,10 +2162,11 @@ function openAddForm() {
     optGroup.appendChild(opt);
   }
   sel.onchange = onRoomChange;
-  onRoomChange();
-
+  // ★日付を入れてから onRoomChange を呼ぶ。逆だと空の日付で空きを見て、埋まっている部屋が「空き」になる。
   document.getElementById('addDate').value = dateStr(currentDate);
   document.getElementById('addDate').onchange = onRoomChange;
+  onRoomChange();
+
   document.getElementById('addName').value = '';
   document.getElementById('addKana').value = '';
   document.getElementById('addPhone').value = '';
@@ -2144,7 +2178,9 @@ function openAddForm() {
   document.getElementById('addSaunaVisit').value = '';
   var zs = document.getElementById('addZipStatus');
   if (zs) { zs.style.display = 'none'; zs.textContent = ''; }
-
+  revealAddForm();
+}
+function revealAddForm() {
   document.getElementById('addOverlay').classList.add('show');
   document.getElementById('addModal').classList.add('show');
 }
@@ -2160,14 +2196,19 @@ function onRoomChange() {
   const ds = document.getElementById('addDate').value;
   const plans = getPlansForRoom(roomId);
   const allRes = loadReservations();
-
-  // スロットマップ取得（在庫チェック用）
-  const slotMap = getSlotMap(roomId, ds, allRes);
-  const carryMap = getOvernightCarryover(roomId, ds, allRes);
-  const merged = {};
-  for (const h of DISPLAY_HOURS) {
-    merged[h] = carryMap[h] || slotMap[h] || null;
-  }
+  // ふたみの日のサウナは、送信時に1名単位の共有枠へ切り替わる。料金と人数もそれに合わせて見せる。
+  // ★日付や施設を変えるたびにここを通す＝ふつうの日に「2名から」を残さない。
+  // ★読めていない間は null のまま持つ＝送信の時に、必ず料金を見て選び直してもらう。
+  ADD_FUTAMI_SHOWN = roomId === 'sauna' ? SV.futamiState(FUTAMI_DAYS, FUTAMI_DAYS_LOADED, ds) : false;
+  const futami = ADD_FUTAMI_SHOWN === true;
+  const priceOf = plan => futami ? FUTAMI_SAUNA.price
+    : ADD_FUTAMI_SHOWN === null ? '料金は確認できません（ふたみの日かどうかを読み込めていません）' : plan.price;
+  const countEl = document.getElementById('addCount');
+  countEl.min = futami ? FUTAMI_SAUNA.minGuests : 1;
+  countEl.max = futami ? FUTAMI_SAUNA.maxGuests : SV.GUESTS_MAX;
+  document.getElementById('addCountHint').textContent = futami
+    ? `ふたみの日のサウナは ${FUTAMI_SAUNA.minGuests}〜${FUTAMI_SAUNA.maxGuests}名です` : '';
+  const notice = SV.dayNotice(BUSINESS_CAL, BUSINESS_CAL_OK, ds);
 
   // プランカード表示
   const planGroup = document.getElementById('planGroup');
@@ -2177,7 +2218,8 @@ function onRoomChange() {
 
   hourGroup.style.display = 'none';
   roomAssignGroup.style.display = 'none';
-  document.getElementById('conflictArea').innerHTML = '';
+  document.getElementById('conflictArea').innerHTML = notice.text && isBoardReadable()
+    ? '<div class="conflict-warning">' + escapeHtml(notice.text) + '</div>' : '';
 
   if (plans.length === 0) {
     planGroup.style.display = 'none';
@@ -2188,50 +2230,47 @@ function onRoomChange() {
   let cardsHtml = '';
 
   for (const plan of plans) {
-    // テニスは特別扱い（slotsがhourly）
-    if (plan.slots === 'hourly') {
-      const isAvail = true; // hourlyは個別スロットチェックで判定
-      cardsHtml += `<div class="plan-card" data-plan-id="${plan.id}" onclick="selectPlan('${plan.id}')">
-        <span class="plan-badge" style="background:${plan.color}">${plan.badge}</span>
-        <div class="plan-info">
-          <div class="plan-name">${plan.name}</div>
-          <div class="plan-price">${plan.price}</div>
-        </div>
-        <span class="plan-status ok">\u6642\u9593\u9078\u629E\u3078</span>
-      </div>`;
-      continue;
-    }
-
-    // 固定スロットプラン - 在庫チェック
-    // このプランが使う部屋が複数ある場合、いずれかの部屋で空きがあればOK
-    let available = false;
-    let availRooms = [];
-    for (const rid of plan.rooms) {
-      if (rid !== roomId) continue; // 選択中の部屋のみチェック
-      const roomSlotMap = (rid === roomId) ? merged : {};
-      const conflict = plan.slots.some(s => s >= 8 && s <= 21 && roomSlotMap[s]);
-      if (!conflict) {
-        available = true;
-        availRooms.push(rid);
-      }
-    }
-
-    const statusHtml = available
-      ? '<span class="plan-status ok">\u25CB \u7A7A\u304D</span>'
-      : '<span class="plan-status full">\u00D7 \u57CB\u307E\u308A</span>';
-
-    cardsHtml += `<div class="plan-card ${!available ? 'disabled' : ''}" data-plan-id="${plan.id}" onclick="${available ? `selectPlan('${plan.id}')` : ''}">
+    const status = planCardStatus(plan, roomId, ds, allRes, notice);
+    const name = futami ? plan.name + '（ふたみの日）' : plan.name;
+    // 表の列は 8:00 始まりなので、日帰りの午前を「8時から」と案内しやすい。名前に時間が入っているプランは重ねない
+    const time = plan.name.includes(':') ? '' : SV.planTimeLabel(plan.id);
+    cardsHtml += `<div class="plan-card ${status.selectable ? '' : 'disabled'}" data-plan-id="${plan.id}" onclick="${status.selectable ? `selectPlan('${plan.id}')` : ''}">
       <span class="plan-badge" style="background:${plan.color}">${plan.badge}</span>
       <div class="plan-info">
-        <div class="plan-name">${plan.name}</div>
-        <div class="plan-price">${plan.price}</div>
+        <div class="plan-name">${name}${time ? ' ' + time : ''}</div>
+        <div class="plan-price">${priceOf(plan)}</div>
       </div>
-      ${statusHtml}
+      <span class="plan-status ${status.cls}">${status.text}</span>
     </div>`;
   }
 
   planCards.innerHTML = cardsHtml;
   selectedPlanId = null;
+}
+
+// 予約追加のプランのカード1枚の状態。
+// ★全室貸切は全部の部屋を見る（選んでいる部屋だけ見ると、別の部屋が埋まっている日も「空き」と出る）。
+//   泊まりは「今夜〜翌朝」の枠で見る。
+function planCardStatus(plan, roomId, ds, allRes, notice) {
+  const ng = text => ({ selectable: false, cls: 'full', text: '× ' + text });
+  if (notice.state === 'closed') return ng('休館日');
+  const rooms = plan.id === 'stay_all' ? plan.rooms : [roomId];
+  const which = ids => (rooms.length > 1 ? '（' + ids.map(shortRoomName).join('・') + '）' : '');
+  if (plan.slots === 'hourly') {
+    // 時間ごとの空きは、選んだあとの時間の一覧で見る
+    if (isFacilityClosedAt(roomId, ds)) return ng('休止中');
+    return { selectable: true, cls: 'ok', text: '時間選択へ' };
+  }
+  const stopped = SV.stoppedRooms(isFacilityClosedAt, rooms, ds, plan.slots);
+  if (stopped.length > 0) return ng('休止中' + which(stopped));
+  if (!isBoardReadable()) return { selectable: true, cls: '', text: '空き未確認' };
+  const full = SV.conflictingRooms(allRes, rooms, ds, plan.slots);
+  return full.length > 0 ? ng('埋まり' + which(full)) : { selectable: true, cls: 'ok', text: '○ 空き' };
+}
+
+// '3号室（6畳）' → '3号室'
+function shortRoomName(id) {
+  return (ROOMS.find(r => r.id === id) || { name: id }).name.replace(/（.*$/, '');
 }
 
 function selectPlan(planId) {
@@ -2246,28 +2285,6 @@ function selectPlan(planId) {
   const plan = PLANS.find(p => p.id === planId);
   const hourGroup = document.getElementById('hourSlotsGroup');
   const roomAssignGroup = document.getElementById('roomAssignGroup');
-  const conflictArea = document.getElementById('conflictArea');
-  conflictArea.innerHTML = '';
-
-  if (plan.slots === 'hourly') {
-    // テニス等: 時間スロット選択UI表示
-    hourGroup.style.display = '';
-    const roomId = document.getElementById('addRoom').value;
-    const ds = document.getElementById('addDate').value;
-    const allRes = loadReservations();
-    const slotMap = getSlotMap(roomId, ds, allRes);
-
-    let html = '';
-    const selectableHours = Array.isArray(plan.allowedHours) ? plan.allowedHours : DISPLAY_HOURS;
-    for (const h of selectableHours) {
-      const occupied = !!slotMap[h];
-      const cls = occupied ? 'hour-chip disabled' : 'hour-chip';
-      html += `<div class="${cls}" data-hour="${h}" onclick="${occupied ? '' : `toggleHourSlot(${h})`}">${h}:00</div>`;
-    }
-    document.getElementById('hourSlots').innerHTML = html;
-  } else {
-    hourGroup.style.display = 'none';
-  }
 
   // 複数部屋プランで部屋選択が必要な場合
   if (plan.rooms.length > 1) {
@@ -2284,6 +2301,39 @@ function selectPlan(planId) {
     roomAssignGroup.style.display = 'none';
     selectedRoomId = plan.rooms[0];
   }
+
+  hourGroup.style.display = plan.slots === 'hourly' ? '' : 'none';
+  if (plan.slots === 'hourly') renderHourChips(plan);
+}
+
+// 時間の選択肢（テニス・ロッジ日帰り）。割り当てた部屋の空きで作る。
+// 埋まった・休止の時間が選ばれたままなら外し、外した時間を返す。
+function renderHourChips(plan) {
+  const ds = document.getElementById('addDate').value;
+  const slotMap = getRoomDayMap(selectedRoomId, ds, loadReservations());
+  const blocked = h => !!slotMap[h] || isFacilityClosedAt(selectedRoomId, ds, h);
+  const dropped = selectedHourSlots.filter(blocked);
+  selectedHourSlots = selectedHourSlots.filter(h => !blocked(h));
+  document.getElementById('hourSlots').innerHTML = plan.allowedHours.map(h => {
+    const cls = blocked(h) ? ' disabled' : selectedHourSlots.includes(h) ? ' selected' : '';
+    return `<div class="hour-chip${cls}" data-hour="${h}" onclick="${blocked(h) ? '' : `toggleHourSlot(${h})`}">${h}:00</div>`;
+  }).join('');
+  return dropped;
+}
+
+// 部屋の割り当ての1行ぶん。ng＝選べない
+function roomAssignStatus(plan, rid, ds, allRes) {
+  const ng = text => ({ ng: true, color: 'var(--red)', text: '× ' + text });
+  const unread = isBoardReadable() ? null : { color: '#6b7280', text: '空き未確認' };
+  if (plan.slots === 'hourly' && selectedHourSlots.length === 0) {
+    const state = SV.roomBeforeHours(allRes, rid, ds, plan.allowedHours, isFacilityClosedAt);
+    if (state !== 'choose') return { ...ng(state === 'stopped' ? '休止中' : '満室'), ...unread };
+    return unread || { color: '#6b7280', text: '時間を選ぶと確認します' };
+  }
+  const hours = plan.slots === 'hourly' ? selectedHourSlots : plan.slots;
+  if (SV.stoppedRooms(isFacilityClosedAt, [rid], ds, hours).length > 0) return { ...ng('休止中'), ...unread };
+  if (SV.conflictingRooms(allRes, [rid], ds, hours).length > 0) return { ...ng('埋まり'), ...unread };
+  return unread || { color: 'var(--green)', text: '○ 空き' };
 }
 
 function renderRoomAssign(plan) {
@@ -2292,22 +2342,20 @@ function renderRoomAssign(plan) {
   const container = document.getElementById('roomAssignCards');
   let html = '';
 
+  if (plan.id === 'stay_all') { // 必ず全部屋を押さえる。1部屋を選ばせると、その部屋だけの予約に見える
+    const names = ROOMS.filter(r => plan.rooms.includes(r.id)).map(r => shortRoomName(r.id));
+    container.innerHTML = `<div style="font-weight:600">${names.length}部屋すべてを押さえます（${names.join('・')}）</div>`;
+    return;
+  }
+
   for (const rid of plan.rooms) {
     const room = ROOMS.find(r => r.id === rid);
-    const slotMap = getSlotMap(rid, ds, allRes);
-    const carryMap = getOvernightCarryover(rid, ds, allRes);
-    const merged = {};
-    for (const h of DISPLAY_HOURS) {
-      merged[h] = carryMap[h] || slotMap[h] || null;
-    }
-
-    const planSlots = plan.slots === 'hourly' ? selectedHourSlots : plan.slots;
-    const conflict = planSlots.some(s => s >= 8 && s <= 21 && merged[s]);
+    const status = roomAssignStatus(plan, rid, ds, allRes);
     const isSelected = rid === selectedRoomId;
 
-    html += `<div class="room-option ${isSelected ? 'selected' : ''} ${conflict ? 'disabled' : ''}" onclick="${conflict ? '' : `selectRoom('${rid}')`}">
+    html += `<div class="room-option ${isSelected ? 'selected' : ''} ${status.ng ? 'disabled' : ''}" onclick="${status.ng ? '' : `selectRoom('${rid}')`}">
       <span class="room-name">${room.icon} ${room.name}</span>
-      <span class="room-status" style="color:${conflict ? 'var(--red)' : 'var(--green)'}">${conflict ? '\u00D7 \u57CB\u307E\u308A' : '\u25CB \u7A7A\u304D'}</span>
+      <span class="room-status" style="color:${status.color}">${status.text}</span>
     </div>`;
   }
 
@@ -2316,15 +2364,14 @@ function renderRoomAssign(plan) {
 
 function selectRoom(roomId) {
   selectedRoomId = roomId;
-  document.querySelectorAll('.room-option').forEach(el => {
-    el.classList.remove('selected');
-  });
-  // roomIdに一致する要素を選択状態に
-  document.querySelectorAll('.room-option').forEach(el => {
-    if (el.querySelector('.room-name').textContent.includes(ROOMS.find(r => r.id === roomId).name)) {
-      el.classList.add('selected');
-    }
-  });
+  const plan = PLANS.find(p => p.id === selectedPlanId);
+  if (!plan) return;
+  const dropped = plan.slots === 'hourly' ? renderHourChips(plan) : [];
+  renderRoomAssign(plan);
+  // 黙って外すと、選んだつもりの時間が入っていないことに気づけない
+  if (dropped.length > 0) {
+    showToast(`${shortRoomName(roomId)}は ${dropped.map(h => h + ':00').join('・')} が空いていないため、選択から外しました`, 6000);
+  }
 }
 
 function toggleHourSlot(hour) {
@@ -2350,8 +2397,15 @@ function toggleHourSlot(hour) {
 }
 
 function closeAddForm() {
+  // 閉じると再送のキーが無くなり、取り直した時に自分の予約とぶつかる（別の部屋なら2件になる）
+  const uncertain = !!ADD_ATTEMPT;
+  if (uncertain && !confirm('先ほどの送信が登録できたか、まだ分かっていません。\nもう一度「予約登録」を押すと確かめられます。\n閉じますか？')) return;
   document.getElementById('addOverlay').classList.remove('show');
   document.getElementById('addModal').classList.remove('show');
+  if (!uncertain) return;
+  currentDate = new Date(ADD_SENT_DATES[0] + 'T00:00:00'); // 確かめる日の表を出す
+  loadGcalData();
+  showToast(ADD_SENT_DATES.map(d => SV.dateLabel(d)).join('と') + 'の表で、登録されていないか確かめてください', 8000);
 }
 
 // zipcloud API（無料）で郵便番号→住所を staff モーダルにも提供
@@ -2371,12 +2425,17 @@ async function lookupAddAddress() {
   statusEl.style.display = 'block';
   statusEl.style.color = '#666';
   statusEl.textContent = '住所を検索中...';
+  // 返事を待つ間に次の予約へ移った・住所を手で入れた時は、届いた住所を入れない
+  const seq = ++ADD_ZIP_SEQ;
+  const before = addr1El.value;
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 5000);
     const resp = await fetch('https://zipcloud.ibsnet.co.jp/api/search?zipcode=' + raw, { signal: ctrl.signal });
     clearTimeout(timer);
     const json = await resp.json();
+    if (seq !== ADD_ZIP_SEQ) return;
+    if (addr1El.value !== before) { statusEl.style.display = 'none'; return; }
     if (json && json.results && json.results.length > 0) {
       const r = json.results[0];
       addr1El.value = (r.address1 || '') + (r.address2 || '') + (r.address3 || '');
@@ -2387,12 +2446,25 @@ async function lookupAddAddress() {
       statusEl.textContent = '該当する住所が見つかりません。直接ご記入ください。';
     }
   } catch (e) {
+    if (seq !== ADD_ZIP_SEQ) return;
     statusEl.style.color = '#dc2626';
     statusEl.textContent = '住所検索サービスに接続できません。直接ご記入ください。';
   }
 }
 
+function setAddSubmitting(on) {
+  ADD_SUBMITTING = on;
+  const btn = document.getElementById('addSubmitBtn');
+  btn.disabled = on;
+  btn.textContent = on ? '登録中…' : '予約登録';
+}
+
+function generateIdempotencyKey() {
+  return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+}
+
 async function submitReservation() {
+  if (ADD_SUBMITTING) return;
   const roomIdFromSelect = document.getElementById('addRoom').value;
   const ds = document.getElementById('addDate').value;
   const name = document.getElementById('addName').value.trim();
@@ -2401,11 +2473,15 @@ async function submitReservation() {
   const zip = document.getElementById('addZip').value.trim();
   const address1 = document.getElementById('addAddress1').value.trim();
   const address2 = document.getElementById('addAddress2').value.trim();
-  const guests = parseInt(document.getElementById('addCount').value) || 1;
+  const guests = SV.guestsFromInput(document.getElementById('addCount').value);
   const note = document.getElementById('addNote').value.trim();
 
   if (!name) {
     showToast('\u304A\u540D\u524D\u3092\u5165\u529B\u3057\u3066\u304F\u3060\u3055\u3044');
+    return;
+  }
+  if (!phone) {
+    showToast('電話番号を入力してください');
     return;
   }
   if (!ds) {
@@ -2429,6 +2505,20 @@ async function submitReservation() {
     return;
   }
   const isFutamiSauna = isSaunaPlan && FUTAMI_DAYS.has(ds);
+  if (isSaunaPlan && isFutamiSauna !== ADD_FUTAMI_SHOWN) {
+    // 開いた時はふたみの日の情報がまだ無かった等。見せていない料金のまま登録しない。
+    onRoomChange();
+    showToast('この日の料金と人数の決まりが変わりました。確かめて、プランを選び直してください', 6000);
+    return;
+  }
+  if (isFutamiSauna && (guests < FUTAMI_SAUNA.minGuests || guests > FUTAMI_SAUNA.maxGuests)) {
+    showToast(`ふたみの日のサウナは ${FUTAMI_SAUNA.minGuests}〜${FUTAMI_SAUNA.maxGuests}名です。人数を直してください`, 6000);
+    return;
+  }
+  if (!guests) {
+    showToast(`人数を確かめてください（1〜${SV.GUESTS_MAX}名）`, 6000);
+    return;
+  }
   const payloadRoomIds = isFutamiSauna
     ? ['sauna_share']
     : (plan.id === 'stay_all' ? plan.rooms.slice() : [roomId]);
@@ -2444,45 +2534,27 @@ async function submitReservation() {
   }
 
   // 在庫の最終チェック
+  // ★登録できたか分からない送信が残っている時は飛ばす。先の送信が届いていれば自分の予約で
+  //   埋まって見えるため、同じキーで送ってサーバに答えてもらう（登録済みならその予約が返る）。
   const allRes = loadReservations();
-  const checkSlots = slotsOverride || (Array.isArray(plan.slots) ? plan.slots : []);
+  const planSlots = slotsOverride || (Array.isArray(plan.slots) ? plan.slots : []);
   const localCheckRoomIds = isFutamiSauna ? ['sauna'] : payloadRoomIds;
-  for (const checkRoomId of localCheckRoomIds) {
-    const slotMap = getSlotMap(checkRoomId, ds, allRes);
-    const carryMap = getOvernightCarryover(checkRoomId, ds, allRes);
-    const conflicting = checkSlots.filter(s => s >= 8 && s <= 21 && (carryMap[s] || slotMap[s]));
-    if (conflicting.length > 0) {
-      showToast('\u9078\u629E\u3057\u305F\u6642\u9593\u5E2F\u306F\u65E2\u306B\u57CB\u307E\u3063\u3066\u3044\u307E\u3059');
-      return;
-    }
+  if (!ADD_ATTEMPT && SV.conflictingRooms(allRes, localCheckRoomIds, ds, planSlots).length > 0) {
+    showToast('\u9078\u629E\u3057\u305F\u6642\u9593\u5E2F\u306F\u65E2\u306B\u57CB\u307E\u3063\u3066\u3044\u307E\u3059');
+    return;
   }
 
-  // === API送信用 slotKey 配列を生成 ===
-  const planSlots = slotsOverride || (Array.isArray(plan.slots) ? plan.slots : []);
-  const slotKeys = [];
-  // 宿泊系: slots先頭のチェックイン時刻より前は翌日扱い。
-  const isStay = planSlots.includes(0) && planSlots.length > 0;
-  const nextDay = (function(){
-    const d = new Date(ds + 'T00:00:00');
-    d.setDate(d.getDate() + 1);
-    return dateStr(d);
-  })();
-  for (const slotRoomId of payloadRoomIds) {
-    for (const h of planSlots) {
-      if (plan.id === 'tennis_full' || plan.id === 'tennis_half') {
-        const hour = String(h).padStart(2, '0');
-        slotKeys.push(slotRoomId + '|' + ds + '|' + hour + '00');
-        slotKeys.push(slotRoomId + '|' + ds + '|' + hour + '30');
-      } else if (isStay && h < planSlots[0]) {
-        slotKeys.push(slotRoomId + '|' + nextDay + '|' + h);
-      } else {
-        slotKeys.push(slotRoomId + '|' + ds + '|' + h);
-      }
-    }
-  }
+  // 職員は何年先でも予約できる決まりなので止めない。年の打ち間違いだけ、ここで読んでもらう。
+  const farFuture = SV.farFutureText(ds, dateStr(new Date()));
+  if (farFuture && !confirm(farFuture)) return;
+
+  // === API送信用 slotKey 配列を生成（空きの判定と同じ規則） ===
+  const isTennisPlan = plan.id === 'tennis_full' || plan.id === 'tennis_half';
+  const slotKeys = SV.planSlotKeys(planSlots, payloadRoomIds, ds, isTennisPlan);
+  const isStay = SV.isOvernightHours(planSlots);
 
   const startDate = ds;
-  const endDate = isStay ? nextDay : ds;
+  const endDate = isStay ? SV.addDays(ds, 1) : ds;
 
   const payload = {
     inventoryVersion: 2,
@@ -2503,69 +2575,110 @@ async function submitReservation() {
   };
 
   // API送信
+  let result;
+  let outcome;
+  let status = 0; // 0 のまま＝返事が届いていない
+  if (!ADD_ATTEMPT) ADD_SENT_DATES = [];
+  if (!ADD_SENT_DATES.includes(ds)) ADD_SENT_DATES.push(ds);
+  const attempt = SV.nextAttempt(ADD_ATTEMPT, SV.bookingFingerprint(payload), generateIdempotencyKey);
+  setAddSubmitting(true);
   try {
-    const authH = await getAuthHeader();
-    const res = await fetch(API_BASE + '/createReservation', {
+    const res = await staffFetch('/createReservation', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authH },
+      headers: { 'Content-Type': 'application/json', 'X-Idempotency-Key': attempt.key },
       body: JSON.stringify(payload),
     });
     if (res.status === 409) {
-      showToast('\u305D\u306E\u6642\u9593\u5E2F\u306F\u4ED6\u306E\u4E88\u7D04\u3068\u91CD\u8907\u3057\u3066\u3044\u307E\u3059');
+      status = res.status;
+      ADD_ATTEMPT = SV.attemptAfterFailure(attempt, status);
+      showToast(ADD_ATTEMPT
+        ? 'その時間帯は埋まっています。先ほど通信が切れた分が登録されていないか、表でご確認ください'
+        : '\u305D\u306E\u6642\u9593\u5E2F\u306F\u4ED6\u306E\u4E88\u7D04\u3068\u91CD\u8907\u3057\u3066\u3044\u307E\u3059', ADD_ATTEMPT ? 8000 : undefined);
       await loadGcalData();
       return;
     }
     if (!res.ok) {
+      status = res.status;
+      ADD_ATTEMPT = SV.attemptAfterFailure(attempt, status);
       const errData = await res.json().catch(() => ({}));
       console.error('API error', errData);
-      // facility_closed / closed_day は職員向けの日本語に置き換える。長文なので表示も長めにする。
+      // 日本語に置き換えると長文になるので、表示も長めにする。
       const errCode = errData && errData.error;
-      showToast(apiErrorMessage(errCode, res.status), hasApiErrorMessage(errCode) ? 6000 : undefined);
+      const futamiHint = isSaunaPlan && errCode === 'invalid_guest_count'
+        ? `（ふたみの日のサウナは${FUTAMI_SAUNA.minGuests}〜${FUTAMI_SAUNA.maxGuests}名です）` : '';
+      showToast(apiErrorMessage(errCode, res.status) + futamiHint, 6000);
       return;
     }
-    const result = await res.json();
+    result = await res.json();
+    outcome = SV.attemptResult(res.status, result, attempt);
+    ADD_ATTEMPT = null;
     console.log('[staff] reservation created:', result.reservationId);
   } catch (e) {
     console.error('予約API送信失敗', e);
-    showToast('\u901A\u4FE1\u30A8\u30E9\u30FC\u3001\u30CD\u30C3\u30C8\u63A5\u7D9A\u3092\u78BA\u8A8D\u3057\u3066\u4E0B\u3055\u3044');
+    if (isLoginExpired(e)) { // 送る前に止まっている＝登録されていない
+      showToast(networkErrorText(e), 8000);
+      return;
+    }
+    if (!status) ADD_ATTEMPT = SV.attemptAfterFailure(attempt, 0);
+    showToast('通信エラーで、登録できたか確認できませんでした。もう一度「予約登録」を押してください（二重には登録されません）', 8000);
     return;
+  } finally {
+    setAddSubmitting(false);
+    if (ADD_ATTEMPT) revealAddForm(); // 送信中に閉じていても、確かめ直せるようにもう一度出す
   }
 
   closeAddForm();
   currentDate = new Date(ds + 'T00:00:00');
-  await loadGcalData(); // APIから最新取得
-  showToast(`${name}\u3055\u3093\u306E\u4E88\u7D04\u3092\u767B\u9332\u3057\u307E\u3057\u305F`);
+  if (outcome === 'previous') {
+    await loadGcalData(); // 前に登録された中身を、最新の一覧から探す
+    showPreviousBooking(result);
+    return;
+  }
+  // 日付・施設・時間まで出す＝違う日・違う部屋・違う時間で登録した時に、その場で気づけるようにする
+  const place = localCheckRoomIds.length > 1 ? plan.name
+    : (ROOMS.find(r => r.id === localCheckRoomIds[0]) || { name: '' }).name;
+  const time = plan.slots === 'hourly' ? SV.hourRanges(planSlots) : SV.planTimeLabel(payload.planId, planSlots);
+  // 予約番号も出す＝この入口の予約にはお客様へのメールが届かず、番号を伝えられるのは電話中だけ。読み上げられる長さで出す。
+  showToast(`${SV.dateLabel(ds)} ${place}${time ? ' ' + time : ''}\n${name}さんの予約を登録しました`
+    + (result.reservationId ? `\n予約番号 ${result.reservationId}` : ''), 20000);
+  await loadGcalData(); // 表示の後に読み直す＝返事が遅れても、次に登録した予約の番号を書き換えない
+}
+
+// 通信が切れた送信が実は届いていて、その後に中身を直して送った場合。直した内容は登録されていない。
+function showPreviousBooking(result) {
+  const saved = loadReservations().find(r => (r._origId || r.id) === result.internalId || r.displayId === result.reservationId);
+  if (saved) {
+    currentDate = new Date(saved.date + 'T00:00:00');
+    render();
+  }
+  const sum = saved && reservationSummary(saved);
+  alert('先ほど通信が切れた時の内容で、予約はもう登録されています。\n\n'
+    + '予約番号：' + (result.reservationId || '—') + '\n'
+    + (sum ? '利用日：' + SV.periodLabel(sum.startDate, sum.endDate, sum.overnight, sum.nights) + '\n施設：' + SV.roomsLabel(sum.roomNames, sum.unit) + '\n' : '')
+    + '\nあとから直した所は反映されていません。表でこの予約を開いて直してください。');
 }
 
 // ===== トースト =====
 // ms 未指定なら従来どおり2.5秒（既存の呼び出しは挙動そのまま）。
 // 読むのに時間がかかる案内文だけ長めに出せるよう任意引数を足した（2026-08-02）。
+// 前の表示のタイマーは必ず止める（残すと、長い案内が前のタイマーで早く消える）。
+let toastTimer = null;
 function showToast(msg, ms) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.classList.add('show');
-  setTimeout(() => el.classList.remove('show'), ms || 2500);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), ms || 2500);
 }
 
 // ===== APIエラーコード → 職員向け日本語 =====
-// createReservation は休止設定に当たると HTTP 400 + { error: 'facility_closed' } を返す。
-// そのままだと画面に「APIエラー: facility_closed」と出て意味が取れないため対応表を持つ（2026-08-02）。
+// 対応表は assets/js/staff-view.js の API_ERRORS（予約追加・内容の修正・区画の変更で共通）。
 // ★ここに無いコードは従来どおりコードをそのまま出す（新しいエラーを握り潰さないため）。
-const API_ERROR_MESSAGES = {
-  facility_closed: 'この施設・時間は休止設定で止まっています。先に『休館・休止設定』で解除してください',
-  closed_day: 'この日は休館日に設定されています',
-  // サウナのメール必須（2026-08-16）は職員入力を対象外にしているため、この画面では
-  // 本来出ない。出たということは職員として認証されていない＝ログインが切れている
-  // （この画面にメール入力欄は無いので、メールを足して解決することはできない）。
-  email_required_for_sauna: 'ログインが切れている可能性があります。一度サインアウトして入り直してから、もう一度登録してください（この画面ではメール欄は不要です）',
-};
-// 'constructor' 等の継承プロパティを拾わないよう自前キーだけを見る
-function hasApiErrorMessage(code) {
-  return typeof code === 'string' && Object.prototype.hasOwnProperty.call(API_ERROR_MESSAGES, code);
-}
 function apiErrorMessage(code, status) {
-  if (hasApiErrorMessage(code)) return API_ERROR_MESSAGES[code];
-  return 'APIエラー: ' + (code || status);
+  return SV.apiErrorText(code) || 'APIエラー: ' + (code || status);
+}
+function networkErrorText(e) {
+  return isLoginExpired(e) ? 'ログインが切れています。もう一度ログインしてください' : '通信エラー';
 }
 
 // ===== Service Worker スタブ =====
@@ -2574,9 +2687,9 @@ if ('serviceWorker' in navigator) {
 }
 
 // ===== 初期化 =====
-// localStorage 完全クリア（旧ダミーデータ・旧手動予約を排除）
+// 旧い控え（予約が氏名・電話ごと入っている）を消す。チェックインの印は別の名前なので残る。
 try { localStorage.removeItem(STORAGE_KEY); } catch(e) {}
-// generateDummyData(); // 無効化：本番運用ではAPIから取得
+if (SV) saveCheckins(SV.pruneCheckins(loadCheckins(), Date.now(), CHECKIN_KEEP_DAYS));
 render();
 // 初期ロードはonAuthStateChangedで行う（ログイン後に自動実行）
 if (_fbUser) loadGcalData();

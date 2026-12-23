@@ -1,10 +1,10 @@
 #!/bin/sh
 # Nissho futami-reservation pre-commit hook
 # 1. マージコンフリクトマーカー検出
-# 2. HTML 内 inline script の JS syntax チェック
+# 2. HTML 内 inline script と .js ファイルの構文チェック
 # 3. 料金表 SSOT 照合テスト（scripts/verify_pricing.js）
-# 4. 平文 credential の簡易検出（STAFF_API_KEY 等）
-# 4b. 個人情報（メール・電話）の検出（2026-09-02 追加・hooks/pii_allowlist.txt）
+# 4. 平文 credential の簡易検出（一覧＝hooks/secret_patterns.txt）
+# 4b. 個人情報（メール・電話）の検出（2026-09-02 追加・一覧＝hooks/pii_patterns.txt／許可＝hooks/pii_allowlist.txt）
 # 5. SHEET_HEADERS 変更タグ強制（2026-05-05 Phase B-3 追加）
 #
 # Bypass: `git commit --no-verify` (非推奨・PR レビュー必須)
@@ -12,28 +12,52 @@
 set -e
 
 FAIL=0
+ROOT="$(git rev-parse --show-toplevel)"
+# ★一時ファイルは毎回べつの場所に置く。決まった名前（/tmp/_pc_*）だと、同じ端末で別のコミットや
+#   テストが同時に走った時に消し合い、個人情報の検査が何も言わずに素通りした（2026-12-23 に実測）。
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+SHEET_MARK="$(git rev-parse --git-dir)/_pc_sheet_headers_touched" # commit-msg へ渡す印
 
-# ===== 1. merge conflict marker check =====
-STAGED=$(git diff --cached --name-only --diff-filter=ACMR)
-if [ -n "$STAGED" ]; then
-  for f in $STAGED; do
-    if [ -f "$f" ]; then
-      # #40: working tree ではなくステージ済み(index)の内容を検査する（部分stage/add漏れ対策）
-      if git show ":$f" 2>/dev/null | grep -nE '^(<{7}|={7}|>{7})( |$)' > /tmp/_pc_conflict.txt; then
-        echo "❌ merge conflict marker found in: $f"
-        cat /tmp/_pc_conflict.txt
-        FAIL=1
-      fi
-    fi
-  done
-  rm -f /tmp/_pc_conflict.txt
+# 一覧ファイルからコメント行と空行を落とす（空行を grep -f に渡すと全行に一致する）。
+rules_of() {
+  grep -vE '^[[:space:]]*(#|$)' "$1" || true
+}
+
+# 検査の式が空・壊れている時は「見つからない」と見分けが付かないので、検査できない扱いにする。
+rules_ok() {
+  [ -s "$1" ] || return 1
+  rc=0; printf 'x\n' | LC_ALL=C grep -qE -f "$1" 2>/dev/null || rc=$?
+  [ "$rc" -le 1 ]
+}
+
+# ★ファイル名は1行1件のまま while read で回す（for で回すと空白入りの名前が割れる）。
+#   quotePath=false が無いと、日本語名は引用符つきの8進数で返ってどの検査も黙って素通りする
+#   （2026-12-23 まで、日本語名の CSV は個人情報の検査を通り抜けていた）。
+STAGED=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMR)
+if printf '%s\n' "$STAGED" | grep -q '^"'; then
+  echo "❌ 引用符・改行・タブなどを含むファイル名は中身を検査できません。名前を変えてください："
+  printf '%s\n' "$STAGED" | grep '^"'
+  FAIL=1
 fi
 
-# ===== 2. HTML inline script syntax check =====
-HTML_FILES=$(echo "$STAGED" | grep -E '\.html$' || true)
+# ===== 1. merge conflict marker check =====
+while IFS= read -r f; do
+  [ -n "$f" ] || continue
+  # #40: working tree ではなくステージ済み(index)の内容を検査する（部分stage/add漏れ対策）
+  if git show ":$f" 2>/dev/null | LC_ALL=C grep -nE '^(<{7}|={7}|>{7})( |$)' > "$TMP_DIR"/conflict.txt; then
+    echo "❌ merge conflict marker found in: $f"
+    cat "$TMP_DIR"/conflict.txt
+    FAIL=1
+  fi
+done <<EOF
+$STAGED
+EOF
+
+# ===== 2. HTML inline script / JS syntax check =====
+HTML_FILES=$(printf '%s\n' "$STAGED" | grep -E '\.html$' || true)
 if [ -n "$HTML_FILES" ]; then
-  for f in $HTML_FILES; do
-    [ -f "$f" ] || continue
+  while IFS= read -r f; do
     # #40: working tree ではなくステージ済み(index)の内容を stdin で渡して検査する
     git show ":$f" 2>/dev/null | node -e "
       const fs = require('fs');
@@ -50,59 +74,66 @@ if [ -n "$HTML_FILES" ]; then
       }
       if (errors > 0) process.exit(1);
     " || FAIL=1
-  done
+  done <<EOF
+$HTML_FILES
+EOF
+fi
+# auth-bootstrap.js は jest も読まない。壊れたまま出ると職員画面が全部ログインできなくなる。
+JS_FILES=$(printf '%s\n' "$STAGED" | grep -E '\.js$' || true)
+if [ -n "$JS_FILES" ]; then
+  while IFS= read -r f; do
+    if ! git show ":$f" 2>/dev/null | node --check - 2> "$TMP_DIR"/js.txt; then
+      echo "❌ JS syntax error: $f"
+      cat "$TMP_DIR"/js.txt
+      FAIL=1
+    fi
+  done <<EOF
+$JS_FILES
+EOF
 fi
 
 # ===== 3. 料金表 SSOT 照合テスト =====
 # index.html / docs/pricing.json / scripts/verify_pricing.js のいずれかが
 # ステージされた場合のみ実行（通常のコミットは軽量化）
 if echo "$STAGED" | grep -qE '(^|/)(index\.html|docs/pricing\.json|scripts/verify_pricing\.js)$'; then
-  if ! node scripts/verify_pricing.js > /tmp/_pc_pricing.txt 2>&1; then
+  if ! node scripts/verify_pricing.js > "$TMP_DIR"/pricing.txt 2>&1; then
     echo "❌ 料金表 SSOT 照合テスト失敗"
-    cat /tmp/_pc_pricing.txt
+    cat "$TMP_DIR"/pricing.txt
     FAIL=1
   fi
-  rm -f /tmp/_pc_pricing.txt
 fi
 
 # ===== 4. credential leak simple scan =====
-# 主要な credential 漏洩パターンを検出（2026-05-13 拡張）。
-# 旧: STAFF_API_KEY 相当の 64 桁 hex のみ
-# 新: + Google API Key (AIza...) / OpenAI sk-... / Stripe sk_live_/rk_live_ / GitHub PAT (ghp_...)
-#     + Bearer ${long_token} のハードコード / Anthropic sk-ant-...
+# 一覧の正本 = hooks/secret_patterns.txt（CI と共用）。
 # 注意: Firebase の apiKey はクライアント公開前提なので除外（漏洩問題なし）。
-if [ -n "$STAGED" ]; then
-  for f in $STAGED; do
-    [ -f "$f" ] || continue
+SECRETS="$ROOT/hooks/secret_patterns.txt"
+if [ -n "$STAGED" ] && [ ! -f "$SECRETS" ]; then
+  echo "❌ hooks/secret_patterns.txt が無いため、秘密の検査ができません"
+  FAIL=1
+elif [ -n "$STAGED" ]; then
+  rules_of "$SECRETS" > "$TMP_DIR"/secret_rules.txt
+  rules_ok "$TMP_DIR"/secret_rules.txt || { echo "❌ hooks/secret_patterns.txt の式が空か壊れています"; FAIL=1; }
+  while IFS= read -r f; do
     case "$f" in
-      *.html|*.js|*.ts|*.md|*.py|*.sh|*.json|*.yaml|*.yml)
-        # Firebase apiKey（AIzaSyDS4b-ukVqd1iiMo7DeRIB2tzKwrt-or10）はクライアント公開OKなので除外
-        # 検出パターン：AIza以外のGoogle系、sk-、ghp_、GitHub fine-grained、Bearer 長文字列、Anthropic
-        if grep -nE \
-          -e "'[a-f0-9]{64}'" \
-          -e "sk-[A-Za-z0-9_-]{40,}" \
-          -e "sk_live_[A-Za-z0-9]{20,}" \
-          -e "rk_live_[A-Za-z0-9]{20,}" \
-          -e "ghp_[A-Za-z0-9]{30,}" \
-          -e "github_pat_[A-Za-z0-9_]{50,}" \
-          -e "sk-ant-[A-Za-z0-9_-]{50,}" \
-          -e "Bearer [A-Za-z0-9_.-]{40,}" \
-          "$f" > /tmp/_pc_leak.txt 2>/dev/null; then
-          # Firebase apiKey（AIzaSyDS4b-…）の正当パターンは除外
-          grep -v "AIzaSyDS4b-ukVqd1iiMo7DeRIB2tzKwrt-or10" /tmp/_pc_leak.txt > /tmp/_pc_leak2.txt
-          if [ -s /tmp/_pc_leak2.txt ]; then
+      *.html|*.js|*.ts|*.md|*.py|*.sh|*.json|*.yaml|*.yml|*.pem|*.key)
+        # §1・§2 と同じくステージ済みの中身を見る（手元だけ消しても、commit されるのは index の方）
+        if git show ":$f" 2>/dev/null | LC_ALL=C grep -nE -f "$TMP_DIR"/secret_rules.txt > "$TMP_DIR"/leak.txt; then
+          # Firebase apiKey の正当パターンは除外。全行が除外されると grep は 1 を返し、
+          # set -e で hook ごと黙って落ちるので || true が要る。
+          grep -v "AIzaSyDS4b-ukVqd1iiMo7DeRIB2tzKwrt-or10" "$TMP_DIR"/leak.txt > "$TMP_DIR"/leak2.txt || true
+          if [ -s "$TMP_DIR"/leak2.txt ]; then
             echo "⚠️  possible credential leak in: $f"
-            cat /tmp/_pc_leak2.txt
+            cat "$TMP_DIR"/leak2.txt
             echo "   → 認証情報は Keychain / .env / Secret Manager に保管してください。"
             echo "   → 本当に必要なら --no-verify でバイパス可（社長承認推奨）"
             FAIL=1
           fi
-          rm -f /tmp/_pc_leak2.txt
         fi
         ;;
     esac
-  done
-  rm -f /tmp/_pc_leak.txt
+  done <<EOF
+$STAGED
+EOF
 fi
 
 # ===== 4b. 個人情報（メール・電話）の検出 =====（2026-09-02 追加）
@@ -111,34 +142,40 @@ fi
 #       §4 の credential スキャンは資格情報8パターンしか見ておらず素通りした。
 # 方針: 許可リスト（hooks/pii_allowlist.txt）に無いメール・電話が staged 差分の
 #       追加行にあれば止める。値は表示せず、行番号と種別だけ出す。
-ALLOW="$(git rev-parse --show-toplevel)/hooks/pii_allowlist.txt"
-if [ -n "$STAGED" ] && [ -f "$ALLOW" ]; then
-  for f in $STAGED; do
-    [ -f "$f" ] || continue
+# 式の正本 = hooks/pii_patterns.txt（CI と共用）。
+ALLOW="$ROOT/hooks/pii_allowlist.txt"
+PII="$ROOT/hooks/pii_patterns.txt"
+if [ -n "$STAGED" ] && { [ ! -f "$ALLOW" ] || [ ! -f "$PII" ]; }; then
+  echo "❌ hooks/pii_allowlist.txt か hooks/pii_patterns.txt が無いため、個人情報の検査ができません"
+  FAIL=1
+elif [ -n "$STAGED" ]; then
+  rules_of "$PII" > "$TMP_DIR"/pii_rules.txt
+  rules_ok "$TMP_DIR"/pii_rules.txt || { echo "❌ hooks/pii_patterns.txt の式が空か壊れています"; FAIL=1; }
+  while IFS= read -r f; do
+    # 見ない物だけを挙げる（見る拡張子を挙げる形だと、.ics や .tsv の予定表がそのまま通る）
     case "$f" in
-      functions/lib/*|*/node_modules/*|*package-lock.json|hooks/pii_allowlist.txt) continue ;;
-      *.html|*.js|*.ts|*.md|*.json|*.csv|*.txt|*.py|*.sh|*.yaml|*.yml) ;;
-      *) continue ;;
+      ''|functions/lib/*|*/node_modules/*|*package-lock.json|hooks/pii_allowlist.txt) continue ;;
+      *.png|*.jpg|*.jpeg|*.gif|*.webp|*.ico|*.woff|*.woff2|*.ttf|*.otf|*.mp4|*.mov) continue ;;
     esac
     # 追加行だけを見る（既存行の棚卸しは CI 側で全ツリーを見る）
-    git diff --cached -U0 -- "$f" 2>/dev/null | grep '^+' | grep -v '^+++' > /tmp/_pc_pii_add.txt 2>/dev/null || true
-    [ -s /tmp/_pc_pii_add.txt ] || continue
-    grep -ohE \
-      -e '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' \
-      -e '0[0-9]{1,4}-[0-9]{1,4}-[0-9]{4}' \
-      -e '0[5789]0[0-9]{8}' \
-      /tmp/_pc_pii_add.txt 2>/dev/null | sort -u > /tmp/_pc_pii_hits.txt || true
-    if [ -s /tmp/_pc_pii_hits.txt ]; then
+    git --literal-pathspecs diff --cached --no-color --no-ext-diff -U0 -- "$f" 2>/dev/null \
+      | LC_ALL=C grep '^+' | LC_ALL=C grep -v '^+++' | LC_ALL=C sed 's/^+//' \
+      > "$TMP_DIR"/pii_add.txt || true
+    [ -s "$TMP_DIR"/pii_add.txt ] || continue
+    # 固定電話の式は前後の1文字ごと拾うので、両端の記号を落としてから許可リストと比べる
+    LC_ALL=C grep -aohE -f "$TMP_DIR"/pii_rules.txt "$TMP_DIR"/pii_add.txt 2>/dev/null \
+      | LC_ALL=C sed -E 's/^[^0-9A-Za-z._%+-]+//; s/[^0-9A-Za-z]+$//' \
+      | LC_ALL=C sort -u > "$TMP_DIR"/pii_hits.txt || true
+    if [ -s "$TMP_DIR"/pii_hits.txt ]; then
       # ★許可リストはコメント行と空行を必ず落とす。空行を -f に渡すと全行に一致し、
       #   grep -v の出力が空になって「合致ゼロ」と誤判定する（set -e で hook ごと死ぬ）。
-      grep -vE '^[[:space:]]*(#|$)' "$ALLOW" > /tmp/_pc_pii_allow.txt || true
-      if [ -s /tmp/_pc_pii_allow.txt ]; then
-        grep -vE -f /tmp/_pc_pii_allow.txt /tmp/_pc_pii_hits.txt > /tmp/_pc_pii_bad.txt 2>/dev/null || true
+      rules_of "$ALLOW" > "$TMP_DIR"/pii_allow.txt
+      if [ -s "$TMP_DIR"/pii_allow.txt ]; then
+        LC_ALL=C grep -vE -f "$TMP_DIR"/pii_allow.txt "$TMP_DIR"/pii_hits.txt > "$TMP_DIR"/pii_bad.txt 2>/dev/null || true
       else
-        cp /tmp/_pc_pii_hits.txt /tmp/_pc_pii_bad.txt
+        cp "$TMP_DIR"/pii_hits.txt "$TMP_DIR"/pii_bad.txt
       fi
-      rm -f /tmp/_pc_pii_allow.txt
-      if [ -s /tmp/_pc_pii_bad.txt ]; then
+      if [ -s "$TMP_DIR"/pii_bad.txt ]; then
         echo "⚠️  個人情報らしき文字列（許可リストに無い）: $f"
         # 値は出さない。先頭数文字だけ出して特定できるようにする。
         while IFS= read -r hit; do
@@ -146,32 +183,42 @@ if [ -n "$STAGED" ] && [ -f "$ALLOW" ]; then
             *@*) echo "   メール形式: $(printf '%s' "$hit" | cut -c1-2)…@$(printf '%s' "$hit" | sed 's/.*@//')" ;;
             *)   echo "   電話形式: $(printf '%s' "$hit" | cut -c1-6)****" ;;
           esac
-        done < /tmp/_pc_pii_bad.txt
+        done < "$TMP_DIR"/pii_bad.txt
         echo "   → このリポジトリは public。commit すると GitHub Pages で公開されます。"
         echo "   → 実在の連絡先なら .env / Secret Manager へ。ダミーなら hooks/pii_allowlist.txt に"
         echo "      理由コメント付きで追加し、コミットに [pii-allow] を付けてください。"
         FAIL=1
       fi
-      rm -f /tmp/_pc_pii_bad.txt
     fi
-    rm -f /tmp/_pc_pii_hits.txt
-  done
-  rm -f /tmp/_pc_pii_add.txt
+  done <<EOF
+$STAGED
+EOF
+fi
+
+# 許可リストに足すメールは「1件の完全一致」だけ。ドメインごと許すと、お客様のアドレスが素通りする。
+WIDE_ALLOW=$(git diff --cached --no-color --no-ext-diff -U0 -- "$ALLOW" 2>/dev/null \
+  | grep '^+' | grep -vE '^(\+\+\+|\+[[:space:]]*#)' | grep '@' \
+  | grep -vE '^\+\^([A-Za-z0-9_%-]|\\[.+])+@([A-Za-z0-9-]|\\\.)+\$$' || true)
+if [ -n "$WIDE_ALLOW" ]; then
+  echo "❌ hooks/pii_allowlist.txt に、ドメインごと許す式が足されています："
+  printf '%s\n' "$WIDE_ALLOW"
+  echo "   → 1件ずつ、先頭の ^ から末尾の \$ までの完全一致で書いてください。"
+  FAIL=1
 fi
 
 # ===== 5. SHEET_HEADERS 変更検知マーカー =====
 # functions/src/lib/sheets.ts（SSOT・2026-05-05 Phase B-1 以降）/ index.ts / constants.ts（legacy 写し）
-# の SHEET_HEADERS / SYNC_CLEAR_RANGE_* が変更されている場合、/tmp にマーカーを置く。
+# の SHEET_HEADERS / SYNC_CLEAR_RANGE_* が変更されている場合、.git の下にマーカーを置く。
 # commit-msg hook が読み取って [sheet-schema] タグの有無を強制する。
 # （pre-commit 段階では .git/COMMIT_EDITMSG がまだ書かれていない可能性が高いため二段構え）
 # 2026-05-13: lib/sheets.ts を watch list に追加（SSOT がそこに移ったが監視漏れていた）。
 # services/sheetsSync.ts の SYNC_CLEAR_RANGE_* ハードコードも併せて検出する。
 SHEET_HEADER_FILES="functions/src/lib/sheets.ts functions/src/services/sheetsSync.ts functions/src/index.ts functions/src/constants.ts"
-rm -f /tmp/_pc_sheet_headers_touched
+rm -f "$SHEET_MARK"
 for f in $SHEET_HEADER_FILES; do
   echo "$STAGED" | grep -qE "(^|/)$(basename $f)\$" || continue
   if git diff --cached "$f" 2>/dev/null | grep -qE "^[+-].*(SHEET_HEADERS|SYNC_CLEAR_RANGE|SHEET_LAST_COLUMN)"; then
-    touch /tmp/_pc_sheet_headers_touched
+    touch "$SHEET_MARK"
   fi
 done
 

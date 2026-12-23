@@ -10,11 +10,13 @@
 <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-auth-compat.js"></script>
 <!-- 認証共通化 2026-05-05 Phase B-2：staff/staff2/staff_tennis.html で重複していたコードを集約 -->
-<script src="assets/js/auth-bootstrap.js?v=20260825" data-load-fn="loadData"></script>
+<script src="assets/js/auth-bootstrap.js?v=20261223" data-load-fn="loadData"></script>
 <!-- 月俯瞰のセル表記（IN/泊/OUT・日）純粋関数。2026-08-16 運営要望①②。
      ★HTMLとJSは別々にキャッシュされるので ?v= を必ず上げる（2026-08-02 の教訓）。
      読めていない場合は render() が従来の数字表示へフォールバックする。 -->
-<script src="assets/js/ledger.js?v=20261203"></script>
+<script src="assets/js/ledger.js?v=20261223"></script>
+<!-- 表を出すか・時間と人数の表記・休館設定の判定（2026-12-23）。中身を変えたら ?v= を必ず上げる。 -->
+<script src="assets/js/staff-view.js?v=20261223"></script>
 <style>
 :root {
   --navy: #1e3a8a;
@@ -98,9 +100,21 @@ body {
 
 .scroll-wrapper {
   overflow: auto;
-  height: calc(100vh - 155px);
   background: #fff;
 }
+/* 見出しと凡例の残りの高さを表に使う（高さを決め打ちすると、一番下の行が画面の外に出て見えない）。紙には効かせない */
+@media screen {
+  body { display: flex; flex-direction: column; }
+  .scroll-wrapper { flex: 1; min-height: 0; }
+}
+/* 予約を読み込めていない時（2026-12-23） */
+.stale-band { background: #b91c1c; color: #fff; padding: 8px 12px; font-size: 13px; font-weight: 700; }
+.board-message { padding: 48px 16px !important; text-align: center; font-size: 15px; font-weight: 700; line-height: 2; white-space: normal; }
+.stale-band button, .board-message button { margin-left: 8px; padding: 6px 14px; border: 1px solid #9ca3af; border-radius: 6px; background: #fff; color: #111827; font-size: 13px; font-weight: 700; cursor: pointer; }
+@media print { .stale-band { display: none !important; } }
+/* いつの内容か（紙だけ）。貼った紙で答える時に、古い表だと気づけるようにする */
+.print-stamp { display: none; }
+.popup-notice { margin-bottom: 10px; padding: 8px 10px; border-radius: 8px; background: #fef3c7; color: #78350f; font-size: 14px; font-weight: 700; }
 .month-table {
   border-collapse: collapse;
   background: #fff;
@@ -131,6 +145,8 @@ body {
   background: #fef3c7;
   color: #b45309;
 }
+/* 今日の印は画面だけ（紙は刷った日が見出しに出る）。土日・休・ふたみの日の色と重ならないよう枠で示す */
+@media screen { .month-table thead th.today { box-shadow: inset 0 0 0 3px #fbbf24; } }
 .month-table thead th.futami::after { content: '★'; display: block; font-size: 9px; }
 .month-table thead th.col-room {
   width: 120px;
@@ -172,6 +188,7 @@ body {
 .cell-full { background: #dc2626; cursor: pointer; color: #fff; font-weight: 700; }
 .cell-past { background: #f3f4f6; color: #9ca3af; }
 .cell-closed { background: #fef2f2; }
+.cell-closed.has-res { cursor: pointer; }
 .closed-day { background: #fef2f2 !important; color: #e94560; }
 .cell-count { font-size: 11px; line-height: 1; }
 /* 宿泊のIN/泊/OUTと日帰りの「日」（2026-08-16 運営要望①②）。
@@ -184,6 +201,7 @@ body {
 .mark-mid { font-weight: 600; color: #047857; }
 .mark-day { font-weight: 700; color: #9a3412; }
 .mark-out { font-weight: 600; color: #6b7280; font-size: 9px !important; }
+.mark-other { font-weight: 700; color: #4b5563; }
 /* ★濃い背景（多め #34d399 / 満 #dc2626）の上では白に戻す。従来 .cell-count は
    .cell-many/.cell-full の color:#fff を継いでいたが、IN/泊/out/日 は自前の濃い色を
    持つため赤セル上でほぼ読めなくなっていた（2026-08-17 のレビュー指摘）。
@@ -213,6 +231,8 @@ body:not(.names-off) .count-when-names-off { display: none; }
   cursor: default;
 }
 .cell-stop.has-res, .cell-stop-part.has-res { cursor: pointer; }
+/* 停止のある日に予約が入っているマス：「停」の下に、IN・out と名前をそのまま出す（2026-12-23） */
+.stop-mark { font-size: 9px; line-height: 1.1; font-weight: 700; color: #e94560; }
 /* 停止の解除（✕）。運営は現場からスマホで触るので指で押せる大きさを確保する */
 .stop-x {
   display: inline-flex;
@@ -367,6 +387,8 @@ body:not(.names-off) .count-when-names-off { display: none; }
     color: #000 !important;
   }
 
+  .print-stamp { display: block; font-size: 11px; line-height: 1.2; }
+
   /* 凡例は紙でも要る（色の意味が分からないと読めない） */
   .legend { padding: 4px 0 !important; font-size: 9px !important; gap: 10px !important; border-bottom: none !important; }
   .legend-box { width: 10px; height: 10px; border: 1px solid #555; }
@@ -398,6 +420,7 @@ body:not(.names-off) .count-when-names-off { display: none; }
   .month-table tbody tr:not(.building-row) td.room-name { height: 22px !important; }   /* 施設の行の最低の高さ */
   /* 予約者名。紙では白文字を使わない方針どおり、どの背景でも黒 */
   .month-table .cell-stack { padding: 1px 0 !important; }
+  .month-table .cell-stack .cell-stack { padding: 0 !important; }   /* 「停」と一緒に入る時。余白を二重に取らない */
   .month-table .cell-names .nm { font-size: 7.5px !important; line-height: 1.15 !important; letter-spacing: -0.05em !important; color: #000 !important; font-weight: 600 !important; }
   .month-table .cell-names .nm .pf { font-size: 7px !important; color: #000 !important; font-weight: 700 !important; }
   .month-table .cell-count { font-size: 11px !important; font-weight: 700 !important; }
@@ -411,6 +434,8 @@ body:not(.names-off) .count-when-names-off { display: none; }
   .month-table .mark-mid { color: #065f46 !important; }
   .month-table .mark-day { color: #7c2d12 !important; }
   .month-table .mark-out { color: #4b5563 !important; font-size: 8.5px !important; font-weight: 600 !important; }
+  .month-table .mark-other { color: #000 !important; }
+  .month-table .stop-mark { font-size: 8.5px !important; line-height: 1.1 !important; color: #7f1d1d !important; font-weight: 700 !important; }
 
   /* ★「日」と「施設」の区分＝ここだけ太線にする */
   .month-table thead th { border-bottom: 2.5px solid #000 !important; font-size: 9.5px !important; }
@@ -483,7 +508,7 @@ body:not(.names-off) .count-when-names-off { display: none; }
     <div class="month-label" id="monthLabel">2026年4月</div>
     <button onclick="changeMonth(1)">▶</button>
     <button class="today-btn" onclick="goToday()">今月</button>
-    <button class="print-btn" onclick="window.print()" title="この月の台帳をそのまま印刷します">🖨 印刷</button>
+    <button class="print-btn" onclick="printBoard()" title="この月の台帳をそのまま印刷します">🖨 印刷</button>
     <button class="name-toggle" id="nameToggleBtn" onclick="toggleLedgerNames()" title="マスに予約者名（姓）を出す・出さないを切り替えます。印刷にも同じ状態で出ます">👤 氏名：表示中</button>
     <a href="staff.html" class="back-btn">📋 詳細</a>
     <a href="staff_book.html" class="back-btn" style="background:#dbeafe;color:#1d4ed8">📝 予約画面で入力</a>
@@ -499,6 +524,7 @@ body:not(.names-off) .count-when-names-off { display: none; }
     <button class="cat-btn" data-cat="sauna" onclick="setCategory('sauna')">🧖 サウナ</button>
     <button class="cat-btn" data-cat="outdoor" onclick="setCategory('outdoor')">⛺ アウトドア</button>
   </div>
+  <div class="print-stamp" id="printStamp"></div>
 </header>
 
 <div class="legend">
@@ -516,6 +542,7 @@ body:not(.names-off) .count-when-names-off { display: none; }
   <div class="legend-item"><div class="legend-box" style="background:repeating-linear-gradient(45deg,#fef2f2 0 4px,#fff 4px 8px)"></div>停 一部停止</div>
 </div>
 
+<div class="stale-band" id="staleBand" style="display:none"></div>
 <div class="scroll-wrapper">
   <table class="month-table" id="monthTable"></table>
 </div>
@@ -537,6 +564,10 @@ body:not(.names-off) .count-when-names-off { display: none; }
 // API_BASE は assets/js/auth-bootstrap.js で window.API_BASE として定義済（2026-05-05 Phase B-2）
 const AVAILABILITY_URL = 'https://availability-6ry33ad4oa-an.a.run.app';
 // APIキーは廃止済み。Firebase Auth IDトークンのみで認証。
+
+// 判定の部品（assets/js/staff-view.js）。読めていない時は表も休館設定も出さない＝空きの誤案内を防ぐ。
+const SV = (typeof NisshoStaffView === 'object' && NisshoStaffView !== null
+  && typeof NisshoStaffView.forceDatesToAdd === 'function') ? NisshoStaffView : null;
 
 // ===== ROOMS定義（カテゴリ・建物別） =====
 //
@@ -653,14 +684,9 @@ const ROW_FACILITY_COUNT = (function () {
   return count;
 })();
 
-// サウナの時間帯。index.html の PLANS（sauna_1〜sauna_4）と一致させること。勝手な時間を書かない。
+// サウナの時間帯（A〜D）。正本は staff-view.js の SAUNA_SLOTS＝ここで時間を持たない。
 const SAUNA_ROOM_IDS = ['sauna', 'sauna_share'];
-const SAUNA_TIME_SLOTS = [
-  { id: 'sauna_1', label: 'A 10:00-12:00', hours: [10, 11] },
-  { id: 'sauna_2', label: 'B 12:30-14:30', hours: [12, 13, 14] },
-  { id: 'sauna_3', label: 'C 15:00-17:00', hours: [15, 16] },
-  { id: 'sauna_4', label: 'D 17:30-19:30', hours: [17, 18, 19] },
-];
+const SAUNA_TIME_SLOTS = SV ? SV.SAUNA_SLOTS : [];
 const FACILITY_CLOSED_MAX = 2000; // サーバ側 businessCalendar POST の上限と同じ
 
 // ===== 状態 =====
@@ -676,6 +702,9 @@ try { LEDGER_NAMES_OFF = localStorage.getItem(LEDGER_NAMES_KEY) === '0'; } catch
 let RESERVATIONS = []; // listReservations API レスポンス
 let FUTAMI_DAYS = new Set(); // ふたみの日リスト
 let LAST_SYNC = null;
+let LOAD_SEQ = 0;         // 読み込みを始めた順の番号
+let LOAD_APPLIED = 0;     // 表に出している読み込みの番号
+let LOAD_FAILED = false;  // 直近の読み込みが失敗したか
 
 // ===== ユーティリティ =====
 function pad(n) { return n < 10 ? '0' + n : '' + n; }
@@ -685,10 +714,6 @@ function dayOfWeek(y, m, d) { return new Date(y, m - 1, d).getDay(); }
 function todayStr() {
   const d = new Date();
   return dateStr(d.getFullYear(), d.getMonth() + 1, d.getDate());
-}
-function safeStoredInteger(value, min, max) {
-  const n = Number(value);
-  return Number.isSafeInteger(n) && n >= min && n <= max ? n : null;
 }
 function isRealIsoDateString(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
@@ -741,6 +766,8 @@ function validateCalendarPayload(data) {
     forceOpen: data.forceOpen.slice(),
     forceClosed: data.forceClosed.slice(),
     facilityClosed: sanitizeFacilityClosed(data.facilityClosed),
+    // 設定の版。保存の時に「この版をもとに直した」と伝える。前のサーバは返さない（undefined のまま）。
+    version: Number.isInteger(data.version) ? data.version : undefined,
   };
 }
 function cloneCalendarSettings(value) {
@@ -749,19 +776,26 @@ function cloneCalendarSettings(value) {
     forceOpen: (value.forceOpen || []).slice(),
     forceClosed: (value.forceClosed || []).slice(),
     facilityClosed: (value.facilityClosed || []).slice(),
+    version: value.version,
   };
+}
+// 保存で送る中身。version は画面の控えなので、そのままは送らない（送るのは baseVersion）。
+function calendarBody(value, extra) {
+  const { version, ...body } = cloneCalendarSettings(value);
+  return JSON.stringify({ ...body, ...extra });
 }
 
 // ===== データ取得 =====
 async function loadData() {
+  const seq = ++LOAD_SEQ;
   document.getElementById('syncIndicator').textContent = '同期中...';
   document.getElementById('syncIndicator').style.background = 'rgba(100,100,100,0.85)';
   try {
-    const authH = await getAuthHeader();
     const [resA, resF, resC] = await Promise.all([
-      fetch(API_BASE + '/listReservations?t=' + Date.now(), { headers: authH }),
+      staffFetch('/listReservations?t=' + Date.now()),
       fetch(API_BASE + '/futamiDays?t=' + Date.now()),
-      fetch(API_BASE + '/businessCalendar?t=' + Date.now()),
+      // fresh=1：サーバの60秒の控えを通さない（保存した直後の停止が、表からいったん消えて見えるため）
+      fetch(API_BASE + '/businessCalendar?fresh=1&t=' + Date.now()),
     ]);
     if (!resA.ok || !resF.ok || !resC.ok) {
       throw new Error('API HTTP error: reservations=' + resA.status + ', futami=' + resF.status + ', calendar=' + resC.status);
@@ -771,12 +805,17 @@ async function loadData() {
       throw new Error('API returned malformed data');
     }
     const nextCalendar = validateCalendarPayload(dataC);
+    // あとから始めた読み込みがもう表に出ていれば、この返事は古い（取り消した予約が戻ってしまう）
+    if (seq < LOAD_APPLIED) return;
+    LOAD_APPLIED = seq;
+    LOAD_FAILED = false;
     RESERVATIONS = (dataA.reservations || []).filter(r => r.status !== 'cancelled');
     FUTAMI_DAYS = new Set(dataF.dates || []);
     // ★60秒ごとの自動更新が、編集中の休館・休止設定を裏で差し替えないようにする。
     //   差し替えると「職員が足した停止が消えたまま保存される（＝すでに保存済みの停止まで消える）」。
     //   予約一覧・ふたみの日は上書きしてよい（読むだけの情報なので新しいほうが正しい）。
-    if (!isCalendarSettingsLocked()) {
+    // 読み込みを待つ間に保存した時は、その前に読まれた古い版が遅れて届く。設定だけ捨てる（次の更新で最新になる）。
+    if (!isCalendarSettingsLocked() && !SV.isOlderCalendar(nextCalendar, CAL_SETTINGS)) {
       CAL_SETTINGS = nextCalendar;
       LAST_GOOD_CAL_SETTINGS = cloneCalendarSettings(nextCalendar);
     }
@@ -784,13 +823,48 @@ async function loadData() {
     document.getElementById('syncIndicator').textContent = '最終同期: ' + LAST_SYNC.toLocaleTimeString();
     document.getElementById('syncIndicator').style.background = 'rgba(40,140,80,0.85)';
     render();
+    syncOpenPopup();
   } catch (e) {
     console.error('load failed', e);
+    if (seq < LOAD_APPLIED) return; // あとから始めた読み込みは成功している
+    LOAD_FAILED = true;
     document.getElementById('syncIndicator').textContent = '同期エラー';
     document.getElementById('syncIndicator').style.background = 'rgba(220,40,40,0.85)';
+    render();
   }
 }
 setInterval(() => { if (_fbUser && !document.hidden) loadData(); }, 60000); // 60秒ごと（ログイン済み＋タブアクティブのみ）
+// 別のタブから戻った時は、次の定期更新を待たずに読み直す（裏にいる間は更新が止まっているため）
+document.addEventListener('visibilitychange', () => { if (_fbUser && !document.hidden) loadData(); });
+
+// ===== 表を出してよいか（2026-12-23）=====
+// 読めていない時に表を出すと、全部「空き」に見える。判定は staff-view.js。
+function currentBoardState() {
+  return SV ? SV.boardState({ hasData: LAST_SYNC !== null, failed: LOAD_FAILED }) : 'failed';
+}
+function staleText() {
+  return SV.staleNotice(LAST_SYNC, new Date());
+}
+function retryLoad() {
+  if (!SV) { location.reload(); return; }
+  loadData();
+}
+// 表の代わりに出す中身。読めている時は null。赤い帯の出し入れもここで行う。
+function boardMessageHtml() {
+  const state = currentBoardState();
+  const band = document.getElementById('staleBand');
+  band.style.display = state === 'stale' ? '' : 'none';
+  if (state === 'stale') band.innerHTML = escapeHtml(staleText()) + '<button onclick="loadData()">再読み込み</button>';
+  if (state === 'loading') return '<tbody><tr><td class="board-message">予約を読み込んでいます…</td></tr></tbody>';
+  if (state === 'failed') return '<tbody><tr><td class="board-message">予約を読み込めていません。空き状況はまだ分かりません。<br><button onclick="retryLoad()">再読み込み</button></td></tr></tbody>';
+  return null;
+}
+function printBoard() {
+  const state = currentBoardState();
+  if (state === 'loading' || state === 'failed') { alert('予約を読み込めていないため、印刷できません。再読み込みしてからお試しください。'); return; }
+  if (state === 'stale' && !confirm(staleText() + '\nこのまま印刷しますか？')) return;
+  window.print();
+}
 
 // ===== 予約 → 日付・部屋マップ =====
 function buildOccupancyMap() {
@@ -830,10 +904,7 @@ function filteredRooms() {
 
 // ===== レンダリング =====
 function isClosedDayLocal(ds) {
-  if (CAL_SETTINGS.forceClosed && CAL_SETTINGS.forceClosed.includes(ds)) return true;
-  if (CAL_SETTINGS.forceOpen && CAL_SETTINGS.forceOpen.includes(ds)) return false;
-  var d = new Date(ds + 'T00:00:00');
-  return (CAL_SETTINGS.defaultClosedDays || [2]).includes(d.getDay());
+  return SV.isClosedDay(CAL_SETTINGS, ds);
 }
 
 // ===== セルの中身（IN / 泊 / OUT / 日）=====
@@ -959,6 +1030,12 @@ function buildCellContent(room, reservations, ds) {
 function render() {
   const { year, month } = currentMonth;
   document.getElementById('monthLabel').textContent = `${year}年${month}月`;
+  const boardMessage = boardMessageHtml();
+  if (boardMessage !== null) {
+    document.getElementById('monthTable').innerHTML = boardMessage;
+    return;
+  }
+  document.getElementById('printStamp').textContent = SV.printStamp(LAST_SYNC, currentBoardState() === 'stale');
   const days = daysInMonth(year, month);
   const today = todayStr();
 
@@ -974,6 +1051,7 @@ function render() {
     if (dow === 0) cls = 'weekend-sun';
     if (closed) cls = 'closed-day';
     if (FUTAMI_DAYS.has(ds)) cls += ' futami';
+    if (ds === today) cls += ' today';
     const closedMark = closed ? '<br><span style="font-size:8px;color:#e94560;">休</span>' : '';
     html += `<th class="${cls}">${d}<br><span style="font-size:9px">${'日月火水木金土'[dow]}</span>${closedMark}</th>`;
   }
@@ -1008,16 +1086,27 @@ function render() {
         let label = content.label;
         if (ds < today) cellClass = 'cell-past';
         else if (isClosedDayLocal(ds) && count === 0) cellClass = 'cell-closed';
-        if (count > 0) cellClass = content.levelClass;
+        if (count > 0) {
+          // 休館日は予約が残っていても休館の色にする＝「夕方から泊まれる」色だと、受けられる日に見える
+          cellClass = ds >= today && isClosedDayLocal(ds) ? 'cell-closed has-res' : content.levelClass;
+        }
         let titleAttr = content.title ? ` title="${escapeHtml(content.title)}"` : '';
         // 施設ごとの停止。モーダルを開かないと分からない状態だと、止めた施設が表では空きに見える。
         // 過ぎた日は運用上どうでもよいので従来どおり灰色のまま。
         const stopState = ds < today ? '' : (stopMap[room.id + '|' + ds] || '');
         if (stopState) {
           cellClass = (stopState === 'all' ? 'cell-stop' : 'cell-stop-part') + (count > 0 ? ' has-res' : '');
-          titleAttr = stopState === 'all' ? ' title="施設停止（終日）"' : ' title="施設停止（一部の時間・区画のみ）"';
-          label = `<span class="cell-count">停${count > 0 ? count : ''}</span>`;
-          printCells.push({ marks: 1, names: 0 });
+          const stopTitle = stopState === 'all' ? '施設停止（終日）' : '施設停止（一部の時間・区画のみ）';
+          titleAttr = ` title="${escapeHtml([stopTitle, content.title].filter(Boolean).join(' ｜ '))}"`;
+          if (count > 0) {
+            // ★予約が残っている日は「停」に置き換えず、IN・out・名前を残す＝
+            //   朝に出る組と今夜泊まる組の区別が、印刷した紙でも付くようにする。
+            label = '<span class="cell-stack"><span class="stop-mark">停</span>' + content.label + '</span>';
+            printCells.push({ ...content.print, stop: true });
+          } else {
+            label = '<span class="cell-count">停</span>';
+            printCells.push({ marks: 1, names: 0 });
+          }
         } else if (content.print) {
           printCells.push(content.print);
         }
@@ -1066,12 +1155,38 @@ function toggleLedgerNames() {
 applyLedgerNamesState();
 
 // ===== セルクリック → 詳細ポップアップ =====
+let POPUP_SHOWN = null; // 開いているポップアップ { roomId, ds, roomName, ids（出している予約）, html }
+
+function cellReservations(roomId, ds) {
+  return (buildOccupancyMap()[roomId] || {})[ds] || [];
+}
+
 function showCellDetail(roomId, ds, roomName) {
-  const occMap = buildOccupancyMap();
-  const list = (occMap[roomId] || {})[ds] || [];
+  const list = cellReservations(roomId, ds);
   if (list.length === 0) return;
   document.getElementById('popupTitle').textContent = roomName;
   document.getElementById('popupSub').textContent = formatDateLabel(ds);
+  const html = cellDetailHtml(list, ds);
+  document.getElementById('popupBody').innerHTML = html;
+  document.getElementById('popupOverlay').classList.add('show');
+  POPUP_SHOWN = { roomId, ds, roomName, ids: list.map(r => r.id), html };
+}
+
+// 開いたままのポップアップを、更新後の一覧に合わせる。中身が同じなら触らない。
+function syncOpenPopup() {
+  if (!POPUP_SHOWN) return;
+  const { roomId, ds, roomName, ids, html } = POPUP_SHOWN;
+  const list = cellReservations(roomId, ds);
+  if (list.length > 0 && cellDetailHtml(list, ds) === html) return;
+  const gone = !RESERVATIONS.some(r => ids.includes(r.id));
+  const body = document.getElementById('popupBody');
+  if (list.length > 0) showCellDetail(roomId, ds, roomName);
+  else { body.innerHTML = ''; POPUP_SHOWN = null; } // 古い中身を残さず、知らせだけにする
+  body.innerHTML = '<div class="popup-notice">'
+    + (gone && list.length === 0 ? 'この予約は取り消されました' : 'ほかの端末で変更されました') + '</div>' + body.innerHTML;
+}
+
+function cellDetailHtml(list, ds) {
   let html = '';
   for (const r of list) {
     const cat = inferCategory(r);
@@ -1080,27 +1195,27 @@ function showCellDetail(roomId, ds, roomName) {
     const time = inferTime(r, ds);
     const badgeClass = cat || 'all';
     const badgeLabel = { stay: '🌙宿泊', day: '☀️日帰り', sport: '🎾スポーツ', sauna: '🧖サウナ', outdoor: '⛺アウトドア' }[cat] || '予約';
-    // 予約番号表示（displayId 優先・既存予約は Auto ID 先頭6文字で代替）
-    const displayId = r.displayId || (r.id ? 'F-' + String(r.id).substring(0, 6).toUpperCase() : '');
-    const guestCount = safeStoredInteger(r.guestCount, 1, 150);
-    const guestCountHtml = guestCount === null
-      ? ''
-      : '<span style="color:#6b7280;font-size:11px">' + escapeHtml(guestCount) + '名</span>';
+    const displayId = SV.displayIdOf(r);
+    // ★guestCount はサウナでは人数、キャンプでは区画数。種類を見ずに「名」を付けない。
+    const party = SV.partyInfo(r);
+    const partyText = [party.sites ? party.sites + '区画' : '', party.people].filter(Boolean).join('・');
+    const guestCountHtml = partyText
+      ? '<span style="color:#6b7280;font-size:11px">' + escapeHtml(partyText) + '</span>' : '';
     html += `
       <div class="res-item">
         <div>
           <div class="name">${escapeHtml(name)} ${guestCountHtml} <span style="color:#0c4a6e;font-family:monospace;font-size:11px;background:#f0f9ff;padding:2px 6px;border-radius:4px;margin-left:6px">${escapeHtml(displayId)}</span></div>
-          <div class="meta">${time}${phone ? ' / ' + escapeHtml(phone) : ''}</div>
+          <div class="meta">${time}${phone ? ` / <a href="tel:${escapeHtml(phone)}">${escapeHtml(phone)}</a>` : ''}</div>
         </div>
         <span class="badge ${badgeClass}">${badgeLabel}</span>
       </div>`;
   }
-  document.getElementById('popupBody').innerHTML = html;
-  document.getElementById('popupOverlay').classList.add('show');
+  return html;
 }
 
 function closePopup() {
   document.getElementById('popupOverlay').classList.remove('show');
+  POPUP_SHOWN = null;
 }
 
 // escapeHtml は assets/js/auth-bootstrap.js の共通実装（引用符もエスケープ）を使用（2026-07-19 集約）
@@ -1109,7 +1224,10 @@ function inferCategory(r) {
   const room = (r.roomIds && r.roomIds[0]) || '';
   // 行への写像は buildOccupancyMap と同じ facilityRowId を使う（キャンプの区画IDも拾う）
   const def = ROOMS.find(x => x.id === facilityRowId(room));
-  return def ? def.category : 'all';
+  if (!def) return 'all';
+  // 27畳やロッジの日帰りまで「宿泊」「アウトドア」と出さない。古い ledger.js の時は部屋の分類のまま。
+  return typeof NisshoLedger === 'object' && NisshoLedger && typeof NisshoLedger.reservationCategory === 'function'
+    ? NisshoLedger.reservationCategory(r.planId, def.category) : def.category;
 }
 
 function inferTime(r, ds) {
@@ -1122,9 +1240,8 @@ function inferTime(r, ds) {
     // 翌朝食い込み（前日宿泊）
     return '前泊継続';
   }
-  const first = hours[0];
-  const last = hours[hours.length - 1];
-  return `${first}:00〜${last + 1}:00`;
+  // ★在庫の「時」から時刻を作ると、サウナB枠（12:30-14:30）が「12:00〜15:00」になる
+  return SV.planTimeLabel(r.planId, hours) || SV.hourRanges(hours);
 }
 
 function formatDateLabel(ds) {
@@ -1167,6 +1284,15 @@ var CAL_DRYRUN_SUPPORTED = null;
 // この間に自動更新が CAL_SETTINGS を差し替えると、編集内容が消えたまま保存される。
 // applyCalendarChange の中から saveCalendarSettings を呼ぶので、真偽値でなく入れ子を数える。
 var CAL_EDIT_IN_FLIGHT = 0;
+function countCalendarEdit(delta) {
+  CAL_EDIT_IN_FLIGHT += delta;
+  document.getElementById('calBusy').style.display = CAL_EDIT_IN_FLIGHT > 0 ? '' : 'none';
+}
+// 前の操作の保存が終わるまで、次の追加・削除を受けない。
+// ★受けると古い版をもとに送ることになり、自分の1つ前の保存を「ほかの端末の変更」と案内してしまう。
+function isCalendarBusy() {
+  return CAL_EDIT_IN_FLIGHT > 0;
+}
 // 過去の停止を一覧に出しているか（描き直しても畳んだ状態を保つ）
 var FACILITY_STOP_SHOW_PAST = false;
 
@@ -1175,11 +1301,11 @@ function isCalendarModalOpen() {
   return !!el && el.style.display === 'flex';
 }
 function isCalendarSettingsLocked() {
-  return CAL_EDIT_IN_FLIGHT > 0 || isCalendarModalOpen();
+  return isCalendarBusy() || isCalendarModalOpen();
 }
 
 async function fetchCalendarSettings() {
-  const res = await fetch(API_BASE + '/businessCalendar?t=' + Date.now());
+  const res = await fetch(API_BASE + '/businessCalendar?fresh=1&t=' + Date.now());
   if (!res.ok) throw new Error('businessCalendar HTTP ' + res.status);
   return validateCalendarPayload(await res.json());
 }
@@ -1197,6 +1323,7 @@ function calendarSnapshot() {
 }
 
 async function openCalendarSettings() {
+  if (!SV) { alert('画面の部品を読み込めていません。この画面を開き直してください'); return; }
   document.getElementById('calModal').style.display = 'flex';
   document.getElementById('calModalBody').innerHTML = '<p style="text-align:center;color:#666;">読み込み中...</p>';
   try {
@@ -1204,15 +1331,21 @@ async function openCalendarSettings() {
     renderCalendarModal();
   } catch (e) {
     console.error('calendar settings load failed', e);
-    document.getElementById('calModalBody').innerHTML =
-      '<div style="text-align:center;color:#b91c1c;line-height:1.7">' +
-      '<strong>休館・休止設定を取得できませんでした。</strong><br>安全のため編集を停止しています。' +
-      '<br><button onclick="openCalendarSettings()" style="margin-top:12px;padding:7px 14px">再試行</button></div>';
+    renderCalendarRetry();
   }
+}
+
+// 今の設定が分からない間は、編集欄を出さない（古い内容をもとに保存させない）
+function renderCalendarRetry() {
+  document.getElementById('calModalBody').innerHTML =
+    '<div style="text-align:center;color:#b91c1c;line-height:1.7">' +
+    '<strong>休館・休止設定を取得できませんでした。</strong><br>安全のため編集を停止しています。' +
+    '<br><button onclick="openCalendarSettings()" style="margin-top:12px;padding:7px 14px">再試行</button></div>';
 }
 
 function closeCalendarModal() {
   document.getElementById('calModal').style.display = 'none';
+  render(); // 開いた時に読み直した設定を、背後の表にも出す
 }
 
 function renderCalendarModal() {
@@ -1525,12 +1658,15 @@ function buildFacilityStopKeys(roomId, date, range) {
 }
 
 async function addFacilityStop() {
+  if (isCalendarBusy()) return;
   rememberFacilityStopForm();
   const roomId = FACILITY_STOP_FORM.roomId;
   const date = FACILITY_STOP_FORM.date;
   const range = FACILITY_STOP_FORM.range;
   if (!Object.prototype.hasOwnProperty.call(FACILITY_LABELS, roomId)) { alert('施設を選んでください'); return; }
   if (!isRealIsoDateString(date)) { alert('日付を選んでください'); return; }
+  // 過ぎた日の停止は効かず一覧にも出ない＝年の打ち間違いだと「止めたつもり」になる
+  if (date < todayStr()) { alert('過ぎた日付です（' + formatJpDate(date) + '）。日付を確かめてください'); return; }
   const keys = buildFacilityStopKeys(roomId, date, range);
   if (!keys.length || !keys.every(isValidFacilityClosedEntry)) { alert('止める範囲を選び直してください'); return; }
   // ★ここで控えを取り、以後この控えだけを触る。dryRun と職員の確認で時間がかかる間に
@@ -1569,6 +1705,9 @@ async function addFacilityStop() {
 
 // ③ 保存後の実地確認。'ok'=サーバに入っている / 'missing'=入っていない / 'unknown'=通信エラーで確認できず
 async function verifyFacilityStopSaved(keys) {
+  const savedIn = list => keys.every(k => (list || []).indexOf(k) !== -1);
+  // 版を返すサーバは保存後の中身も返す＝それに入っていれば、読み直さなくても保存できている
+  if (CAL_SETTINGS.version >= 0 && savedIn(CAL_SETTINGS.facilityClosed)) return 'ok';
   let server;
   try {
     server = await fetchCalendarSettings();
@@ -1576,15 +1715,16 @@ async function verifyFacilityStopSaved(keys) {
     console.warn('calendar verify failed', e);
     return 'unknown';
   }
-  // 確認で取れた内容がサーバの実物。これを画面の正とする
+  // ★入っていない返事を画面の正にしない。古い返事だった場合、次の保存でこの停止がサーバから消える。
+  if (!savedIn(server.facilityClosed)) return 'missing';
   CAL_SETTINGS = server;
   LAST_GOOD_CAL_SETTINGS = cloneCalendarSettings(server);
   render();
-  const list = server.facilityClosed || [];
-  return keys.every(k => list.indexOf(k) !== -1) ? 'ok' : 'missing';
+  return 'ok';
 }
 
 async function removeFacilityStop(index) {
+  if (isCalendarBusy()) return;
   const unit = FACILITY_STOP_UNIT_INDEX[Number(index)];
   if (!unit || !unit.keys.length) return;
   // 同じ日に A〜D が並ぶので、施設名と日付だけでは誤タップを止められない。枠まで読ませる
@@ -1598,6 +1738,7 @@ async function removeFacilityStop(index) {
 
 // 過ぎた停止をまとめて片付ける（今日より前の要素だけを除いて保存する）
 async function removePastFacilityStops() {
+  if (isCalendarBusy()) return;
   const list = (CAL_SETTINGS.facilityClosed || []);
   const pastKeys = pastFacilityStopKeys(list);
   if (!pastKeys.length) { alert('過去の停止はありません'); return; }
@@ -1611,6 +1752,7 @@ async function removePastFacilityStops() {
 }
 
 async function toggleClosedDay(dow) {
+  if (isCalendarBusy()) { renderCalendarModal(); return; } // チェックボックスの見た目を元に戻す
   const days = ['日','月','火','水','木','金','土'];
   const current = CAL_SETTINGS.defaultClosedDays || [];
   const willClose = !current.includes(dow);
@@ -1631,62 +1773,56 @@ async function toggleClosedDay(dow) {
   if (await saveCalendarSettings(next)) renderCalendarModal();
 }
 
-async function addForceDate(field) {
+function addForceDate(field) {
   const input = document.getElementById(field === 'forceOpen' ? 'addForceOpen' : 'addForceClosed');
-  const val = input.value;
-  if (!val) return;
-  const next = calendarSnapshot();
-  if (!next[field]) next[field] = [];
-  if (!next[field].includes(val)) next[field].push(val);
-  input.value = '';
-  // 臨時休業日を足すと、その日に入っている予約が宙に浮く（2026-09-24 に有料予約が取り残された事故）
-  const ok = field === 'forceClosed' ? await applyCalendarChange(next) : await saveCalendarSettings(next);
-  if (ok) renderCalendarModal();
+  if (input.value) return addForceDays(field, [input], true);
 }
 
-async function addForceRange(field) {
-  var fromId = field === 'forceOpen' ? 'rangeOpenFrom' : 'rangeClosedFrom';
-  var toId = field === 'forceOpen' ? 'rangeOpenTo' : 'rangeClosedTo';
-  var from = document.getElementById(fromId).value;
-  var to = document.getElementById(toId).value;
-  if (!from || !to || from > to) { alert('期間を正しく指定してください'); return; }
-  var next = calendarSnapshot();
-  if (!next[field]) next[field] = [];
-  var closedDays = next.defaultClosedDays || [2];
-  var d = new Date(from + 'T00:00:00');
-  var end = new Date(to + 'T00:00:00');
-  var count = 0;
-  while (d <= end) {
-    var ds = d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
-    if (field === 'forceOpen') {
-      // 定休曜日に該当する日だけ追加
-      if (closedDays.includes(d.getDay()) && !next.forceOpen.includes(ds)) {
-        next.forceOpen.push(ds);
-        count++;
-      }
+function addForceRange(field) {
+  const prefix = field === 'forceOpen' ? 'rangeOpen' : 'rangeClosed';
+  return addForceDays(field, [document.getElementById(prefix + 'From'), document.getElementById(prefix + 'To')], false);
+}
+
+// 臨時休業日・特別営業日を足す（日付1つ／期間の一括）。どの日を足すかは staff-view.js の forceDatesToAdd。
+async function addForceDays(field, inputs, single) {
+  if (isCalendarBusy()) return;
+  const from = inputs[0].value;
+  const to = inputs[inputs.length - 1].value;
+  const next = calendarSnapshot();
+  const plan = SV.forceDatesToAdd(next, field, from, to, todayStr(), single);
+  if (plan.error) { alert(plan.error); return; }
+  const list = days => days.map(formatJpDate).join('、');
+  let dates = plan.dates;
+  let reopened = [];
+  if (plan.inClosed.length > 0) {
+    // 臨時休業日が優先されるので、両方に入れただけでは休館のまま
+    if (confirm(list(plan.inClosed) + ' は臨時休業日に入っています。\n臨時休業日から外して、営業にしますか？\n（「キャンセル」なら、休館のままにします）')) {
+      reopened = plan.inClosed;
+      next.forceClosed = next.forceClosed.filter(d => !reopened.includes(d));
     } else {
-      // 営業日（定休曜日でない日）だけ追加
-      if (!closedDays.includes(d.getDay()) && !next.forceClosed.includes(ds)) {
-        next.forceClosed.push(ds);
-        count++;
-      }
+      dates = dates.filter(d => !plan.inClosed.includes(d));
     }
-    d.setDate(d.getDate() + 1);
   }
-  document.getElementById(fromId).value = '';
-  document.getElementById(toId).value = '';
-  if (count > 0) {
-    const ok = field === 'forceClosed' ? await applyCalendarChange(next) : await saveCalendarSettings(next);
-    if (ok) {
-      renderCalendarModal();
-      alert(count + '日追加しました');
-    }
-  } else {
-    alert('追加対象の日がありませんでした');
+  if (dates.length === 0 && reopened.length === 0) {
+    alert(single ? 'その日は追加していません（すでに登録済みか、休館のままにした日です）' : '追加対象の日がありませんでした');
+    return;
   }
+  next[field] = next[field].concat(dates);
+  inputs.forEach(el => { el.value = ''; });
+  // 臨時休業日を足すと、その日に入っている予約が宙に浮く（2026-09-24 に有料予約が取り残された事故）。
+  // ★特別営業日だった日を閉める時も、特別営業日からは外さない＝臨時休業日を消せば元の営業に戻る。
+  const ok = field === 'forceClosed' ? await applyCalendarChange(next) : await saveCalendarSettings(next);
+  if (!ok) return;
+  renderCalendarModal();
+  if (single) return;
+  alert(formatJpDate(from) + '〜' + formatJpDate(to) + ' のうち ' + dates.length + '日を'
+    + (field === 'forceClosed' ? '休館にしました' : '特別営業日にしました')
+    + (plan.wasOpen.length > 0 ? '\n特別営業日だった日も休館にしました：' + list(plan.wasOpen) : '')
+    + (reopened.length > 0 ? '\n臨時休業日から外しました：' + list(reopened) : ''));
 }
 
 async function removeForceDate(field, date) {
+  if (isCalendarBusy()) return;
   const next = calendarSnapshot();
   next[field] = (next[field] || []).filter(d => d !== date);
   if (field === 'forceOpen') {
@@ -1704,13 +1840,10 @@ async function removeForceDate(field, date) {
 // 「予約できなくする方向」の変更だけ、保存前にサーバへ dryRun を投げて
 // すでに入っている予約と矛盾しないか確かめる。矛盾したら職員に続行を確認する。
 async function dryRunCalendar(settings) {
-  const authH = await getAuthHeader();
-  const body = cloneCalendarSettings(settings);
-  body.dryRun = true;
-  const res = await fetch(API_BASE + '/businessCalendar', {
+  const res = await staffFetch('/businessCalendar', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authH },
-    body: JSON.stringify(body),
+    headers: { 'Content-Type': 'application/json' },
+    body: calendarBody(settings, { dryRun: true }),
   });
   if (!res.ok) throw new Error('businessCalendar dryRun HTTP ' + res.status);
   return await res.json();
@@ -1722,6 +1855,7 @@ async function confirmNoConflicts(settings) {
     result = await dryRunCalendar(settings);
   } catch (e) {
     console.warn('calendar dryRun failed', e);
+    if (isLoginExpired(e)) { alert(CAL_LOGIN_EXPIRED); return false; }
     return confirm('すでに入っている予約と矛盾しないかを確認できませんでした（通信エラー）。\nこのまま設定を保存しますか？');
   }
   if (!result || result.dryRun !== true) {
@@ -1731,59 +1865,101 @@ async function confirmNoConflicts(settings) {
     return confirm('このサーバーは保存前チェックに対応していません。\nすでに入っている予約と矛盾するか確認できません。保存を続けますか？');
   }
   CAL_DRYRUN_SUPPORTED = true;
-  const count = Number(result.count) || 0;
-  if (count === 0) return true;
-  const affected = Array.isArray(result.affected) ? result.affected : [];
-  const ids = affected.slice(0, 5)
-    .map(a => (a && a.displayId ? String(a.displayId) : ''))
-    .filter(Boolean).join('、');
-  const more = count > 5 ? ' ほか' : '';
-  return confirm('この設定にすると、すでに入っている予約' + count + '件と矛盾します（予約番号 ' + (ids || '不明') + more + '）。\n続けますか？');
+  const text = SV.calendarConflictText(result);
+  return text === '' || confirm(text);
+}
+
+const CAL_LOGIN_EXPIRED = 'ログインが切れているため、保存していません。\nログインし直してから、もう一度操作してください';
+
+// ほかの端末が先に設定を変えていた。最新を読み直して、もう一度操作してもらう。
+// ★黙って重ねて保存しない＝ほかの端末で止めた日や施設が、予約できる状態に戻ってしまう。
+async function reloadChangedCalendar() {
+  alert('ほかの端末などで休館・休止設定が変わっていたため、保存していません。\n最新の内容を読み直します。確かめてから、もう一度操作してください');
+  await openCalendarSettings();
+  render();
 }
 
 // 予約を締める方向の変更はこれを通す（確認 → 保存）。
 // settings は呼び出し元が作った控え。CAL_SETTINGS は保存が通ってから差し替える。
 async function applyCalendarChange(settings) {
   const payload = cloneCalendarSettings(settings);
-  CAL_EDIT_IN_FLIGHT++;
+  countCalendarEdit(1);
   try {
     const ok = await confirmNoConflicts(payload);
     if (ok) return await saveCalendarSettings(payload);
     // 職員が「やめる」を選んだ。控えを捨てるだけなので CAL_SETTINGS は元のまま。
     if (CAL_DRYRUN_SUPPORTED === false) {
       // 未対応サーバーでは上の dryRun が本番の書き込みになっている可能性があるので元に戻す
-      await saveCalendarSettings(LAST_GOOD_CAL_SETTINGS);
+      // 戻せたか分からない時は、saveCalendarSettings が出した案内（再試行の画面）を残す
+      if (!(await saveCalendarSettings(LAST_GOOD_CAL_SETTINGS))) return false;
     }
     renderCalendarModal();
     return false;
   } finally {
-    CAL_EDIT_IN_FLIGHT--;
+    countCalendarEdit(-1);
   }
+}
+
+// 画面の控えを差し替え、月俯瞰の表（停止の表示）も描き直す
+function setCalendarSettings(value) {
+  CAL_SETTINGS = cloneCalendarSettings(value);
+  LAST_GOOD_CAL_SETTINGS = cloneCalendarSettings(value);
+  render();
+}
+
+// 保存が成功の返事で終わらなかった時。返事だけが落ちて、サーバには入っていることがある。
+// ★「保存していない」と言い切る前に読み直す。入っていれば true（保存できたものとして扱う）。
+async function recheckCalendarSave(sent) {
+  let now = null;
+  try {
+    now = await fetchCalendarSettings();
+  } catch (e) {
+    console.error('calendar recheck failed', e);
+  }
+  if (now && SV.sameCalendar(now, sent)) { setCalendarSettings(now); return true; }
+  // 版を返さない前のサーバの返事は、60秒前の控えかもしれない＝入っていないと言い切れず、画面の正にもしない
+  if (!now || now.version === undefined) {
+    renderCalendarRetry();
+    alert('保存できたか確認できません。開き直して確かめてください');
+    return false;
+  }
+  setCalendarSettings(now);
+  renderCalendarModal();
+  alert('保存できていません。今の設定を読み直しました');
+  return false;
 }
 
 async function saveCalendarSettings(settings) {
   const payload = cloneCalendarSettings(settings);
-  CAL_EDIT_IN_FLIGHT++;
+  const baseVersion = payload.version;
+  countCalendarEdit(1);
   try {
-    const authH = await getAuthHeader();
-    const res = await fetch(API_BASE + '/businessCalendar', {
+    const res = await staffFetch('/businessCalendar', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authH },
-      body: JSON.stringify(payload),
+      headers: { 'Content-Type': 'application/json' },
+      body: calendarBody(payload, { baseVersion }), // 前のサーバの時は undefined＝送られない
     });
+    if (res.status === 409) { await reloadChangedCalendar(); return false; }
     if (!res.ok) throw new Error('businessCalendar save HTTP ' + res.status);
-    CAL_SETTINGS = cloneCalendarSettings(payload);
-    LAST_GOOD_CAL_SETTINGS = cloneCalendarSettings(payload);
-    render(); // 月俯瞰の表（停止の表示）も合わせて描き直す
+    // 保存後の中身と新しい版を返事から受け取る（前のサーバは {ok:true} だけ＝送った内容を正とする）
+    let saved = payload;
+    try {
+      saved = validateCalendarPayload(await res.json());
+    } catch (e) {
+      // 版が分からないまま次を保存すると、ほかの端末の変更を消しうる。-1 なら次の保存は必ず読み直しになる。
+      if (baseVersion !== undefined) payload.version = -1;
+    }
+    setCalendarSettings(saved);
     return true;
   } catch(e) {
     console.error('calendar settings save failed', e);
+    if (!isLoginExpired(e)) return await recheckCalendarSave(payload);
     CAL_SETTINGS = cloneCalendarSettings(LAST_GOOD_CAL_SETTINGS);
     renderCalendarModal();
-    alert('保存に失敗しました。変更前の設定に戻しました');
+    alert(CAL_LOGIN_EXPIRED);
     return false;
   } finally {
-    CAL_EDIT_IN_FLIGHT--;
+    countCalendarEdit(-1);
   }
 }
 
@@ -1796,6 +1972,7 @@ if (_fbUser) loadData();
   <!-- スマホでも入るように max-width を併記（運営は現場からスマホで触る） -->
   <div style="background:#fff;border-radius:12px;padding:24px;width:400px;max-width:100%;max-height:85vh;overflow-y:auto;position:relative;">
     <button onclick="closeCalendarModal()" style="position:absolute;top:12px;right:12px;background:none;border:none;font-size:20px;cursor:pointer;">✕</button>
+    <div id="calBusy" style="display:none;position:sticky;top:0;z-index:1;margin:0 28px 10px 0;padding:8px 10px;border-radius:8px;background:#fef3c7;color:#78350f;font-size:14px;font-weight:700;">保存しています…</div>
     <div id="calModalBody"></div>
   </div>
 </div>

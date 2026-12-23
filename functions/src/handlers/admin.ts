@@ -5,7 +5,7 @@
 
 import { onRequest } from 'firebase-functions/v2/https';
 import { db } from '../lib/firestore';
-import { setCors } from '../lib/cors';
+import { setCors, checkOrigin } from '../lib/cors';
 import { checkRateLimit } from '../lib/rateLimit';
 import { requireStaffAuth } from '../lib/auth';
 import { syncReservationsToSheets } from '../services/sheetsSync';
@@ -53,12 +53,15 @@ export const listAuditLog = onRequest(
   }
 );
 
-/** POST /triggerSyncToSheets — staff画面からの手動スプシ同期トリガ */
+/** POST /triggerSyncToSheets — 手動スプシ同期トリガ（staff認証・使い方は docs/RUNBOOK.md §4） */
 export const triggerSyncToSheets = onRequest(
   { region: 'asia-northeast1' },
   async (req, res) => {
     if (setCors(req, res)) return;
+    if (!checkRateLimit(req, res, 'triggerSyncToSheets')) return;
     if (!(await requireStaffAuth(req, res))) return;
+    if (!checkOrigin(req, res)) return;
+    if (req.method !== 'POST') { res.status(405).json({ error: 'method_not_allowed' }); return; }
     try {
       const result = await syncReservationsToSheets(db);
       res.status(200).json({ ok: true, ...result });

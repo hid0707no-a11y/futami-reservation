@@ -31,7 +31,8 @@ jest.mock('../../src/lib/mail', () => ({
 }));
 
 import * as admin from 'firebase-admin';
-import { updateReservation, cancelReservation, changeCampSites } from '../../src/handlers/reservation';
+import { clearFirestore } from './helpers/clearFirestore';
+import { updateReservation, cancelReservation, changeCampSites, listReservations } from '../../src/handlers/reservation';
 import { availability, businessCalendar, futamiDays } from '../../src/handlers/availability';
 import { createReservation } from '../../src/handlers/createReservation';
 
@@ -57,15 +58,25 @@ function invoke(handler: any, req: any): Promise<{ statusCode: number; body: any
   });
 }
 
-async function clearDb() {
-  await fetch(
-    'http://127.0.0.1:8080/emulator/v1/projects/futami-yoyaku-492607/databases/(default)/documents',
-    { method: 'DELETE' }
-  ).catch(() => { /* noop */ });
-}
+const clearDb = () => clearFirestore(db);
 
 beforeEach(clearDb);
 afterAll(async () => { await admin.app().delete(); });
+
+const mailMocks = jest.requireMock('../../src/lib/mail') as {
+  sendConfirmationEmail: jest.Mock; sendStaffNotification: jest.Mock; sendCancellationEmail: jest.Mock;
+};
+const isStaffMock = (jest.requireMock('../../src/lib/auth') as { isVerifiedStaffRequest: jest.Mock }).isVerifiedStaffRequest;
+/** 予約の本文を、冪等キーつき／なしの POST にする。 */
+const postReq = (body: any, key?: string): any => ({
+  method: 'POST', query: {}, headers: key ? { 'x-idempotency-key': key } : {}, body,
+});
+const resDoc = async (id: string) => (await db.collection('reservations').doc(id).get()).data() as any;
+/** 同時送信のテストの持ち時間。emulator の取り合い待ちだけで3〜4秒かかり、既定の5秒では時々落ちる。 */
+const CONCURRENT_TIMEOUT_MS = 20_000;
+const countOf = async (name: string) => (await db.collection(name).get()).size;
+const auditLogs = async (id: string) =>
+  (await db.collection('reservations').doc(id).collection('audit_log').get()).docs.map(d => d.data() as any);
 
 describe('updateReservation（#2/#5/#9）', () => {
   it('存在しない予約は 404', async () => {
@@ -128,6 +139,31 @@ describe('cancelReservation（#4）', () => {
     expect(r.body.status).toBe('cancelled');
     const slot = await db.collection('slots').doc('room_27|2026-07-01|10').get();
     expect(slot.exists).toBe(false);
+
+    // 誰が取り消したかが1件残り、もう一度押しても増えない
+    const logs = await auditLogs('c1');
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toMatchObject({
+      action: 'cancel', actor: 'staff@test', before: { status: 'confirmed' }, after: { status: 'cancelled' },
+    });
+    await invoke(cancelReservation, postReq({ id: 'c1' }));
+    expect(await auditLogs('c1')).toHaveLength(1);
+  });
+
+  // 2026-04-27 以前のキャンプ（shared_slots 方式）。分岐を消すのは、本番に残っていないと確かめてから
+  it('旧キャンプ予約：共有枠の使用数を戻し、0になった枠は消す（取り消しの記録も残る）', async () => {
+    const shared = db.collection('shared_slots');
+    await db.collection('reservations').doc('old1').set({
+      status: 'confirmed', isCamp: true, guestCount: 2, customer: { name: 'A' },
+      slots: ['camp|2026-07-05|14', 'camp|2026-07-05|15'],
+    });
+    await shared.doc('camp|2026-07-05|14').set({ used: 3, reservationIds: ['old1', 'other'] });
+    await shared.doc('camp|2026-07-05|15').set({ used: 2, reservationIds: ['old1'] });
+
+    expect((await invoke(cancelReservation, postReq({ id: 'old1' }))).statusCode).toBe(200);
+    expect((await shared.doc('camp|2026-07-05|14').get()).data()).toMatchObject({ used: 1, reservationIds: ['other'] });
+    expect((await shared.doc('camp|2026-07-05|15').get()).exists).toBe(false);
+    expect((await auditLogs('old1')).map(l => l.action)).toEqual(['cancel']);
   });
 
   it('所有権チェック：他予約が再取得した slot は削除しない（#4 二重予約事故防止）', async () => {
@@ -362,6 +398,16 @@ describe('createReservation セキュリティバッチ（2026-07-19・real-path
     expect(stored.slots).toEqual(lodge.slots);
   });
 
+  const lodgeDay = (date: string, hours: number[]) => ({
+    planId: 'lodge_day', roomIds: ['lodge_a'], inventoryVersion: 2,
+    slots: fixedSlots('lodge_a', date, hours), startDate: date, endDate: date, nights: 0,
+  });
+  const lodgeStay = (start: string, nights: number) => ({
+    planId: 'lodge_stay', roomIds: ['lodge_a'], nights,
+    slots: overnightSlots(['lodge_a'], start, nights, STAY_HOURS),
+    startDate: start, endDate: addDays(start, nights),
+  });
+
   // ===== ロッジの二重予約（2026-09-02 修正）=====
   // STAY_HOURS=[16..23,0..9] なので連泊の中日に 10-15時 の slot が無く、lodge_day の
   // [10..15] と1つも重ならない＝slot キーの排他をすり抜けて同じロッジが二重に売れていた。
@@ -424,6 +470,45 @@ describe('createReservation セキュリティバッチ（2026-07-19・real-path
     expect(stay.statusCode).toBe(409);
     expect(stay.body.error).toBe('slot_conflict');
     expect((await db.collection('reservations').get()).size).toBe(1);
+  });
+
+  // 2026-12-23：連泊側が中日の10時しか見ておらず、10時を含まない日帰りと二重に取れていた
+  it.each([10, 11, 12, 13, 14, 15])('逆方向：中日の日帰りが %i 時の1時間だけでも、2泊は 409', async hour => {
+    const midDay = addDays(OPEN_WEDNESDAY, 1);
+    expect((await invoke(createReservation, base(lodgeDay(midDay, [hour])))).statusCode).toBe(201);
+    const stay = await invoke(createReservation, base(lodgeStay(OPEN_WEDNESDAY, 2)));
+    expect(stay.statusCode).toBe(409);
+    expect(stay.body.conflicts).toEqual(['lodge_a|' + midDay + '|' + hour]);
+    expect(await countOf('reservations')).toBe(1);
+  });
+
+  it('日帰り（13〜15時）と2泊を同時に送っても、成立するのは1件だけ', async () => {
+    const results = await Promise.all([
+      invoke(createReservation, base(lodgeDay(addDays(OPEN_WEDNESDAY, 1), [13, 14, 15]))),
+      invoke(createReservation, base(lodgeStay(OPEN_WEDNESDAY, 2))),
+    ]);
+    expect(results.map(r => r.statusCode).sort()).toEqual([201, 409]);
+    expect(await countOf('reservations')).toBe(1);
+  }, CONCURRENT_TIMEOUT_MS);
+
+  // 朝に発つ客と夕に来る客が別の予約なら、日中は空いている（空いているのに必ず断っていた）
+  it('★入れ替わり日（1泊＋1泊・別の予約）の日帰りは成立する', async () => {
+    expect((await invoke(createReservation, base(lodgeStay(OPEN_WEDNESDAY, 1)))).statusCode).toBe(201);
+    expect((await invoke(createReservation, base(lodgeStay(OPEN_THURSDAY, 1)))).statusCode).toBe(201);
+    const day = await invoke(createReservation, base(lodgeDay(OPEN_THURSDAY, [11, 12])));
+    expect(day.statusCode).toBe(201);
+    expect(await countOf('reservations')).toBe(3);
+  });
+
+  it('空き状況 API の lodgeMidDays は、サーバが日帰りを断る日とそろう（予約IDは出さない）', async () => {
+    const stay = await invoke(createReservation, base(lodgeStay(OPEN_WEDNESDAY, 2)));
+    await invoke(createReservation, base(lodgeStay(addDays(OPEN_WEDNESDAY, 2), 1))); // 入れ替わり日をもう1つ作る
+    const r = await invoke(availability, { method: 'GET', query: {}, headers: {}, body: {} });
+    expect(r.body.lodgeMidDays).toEqual(['lodge_a|' + OPEN_THURSDAY]);
+    expect(JSON.stringify(r.body)).not.toContain(stay.body.internalId);
+    for (const [date, status] of [[OPEN_THURSDAY, 409], [addDays(OPEN_WEDNESDAY, 2), 201]] as const) {
+      expect((await invoke(createReservation, base(lodgeDay(date, [13])))).statusCode).toBe(status);
+    }
   });
 
   it('通常サウナはふたみの日に通常inventoryで予約できない', async () => {
@@ -536,7 +621,8 @@ describe('createReservation セキュリティバッチ（2026-07-19・real-path
     req.headers['x-idempotency-key'] = key;
     const r = await invoke(createReservation, req);
     expect(r.statusCode).toBe(200);
-    expect(r.body.reservationId).toBe('F-EXISTING');
+    // 中身のハッシュが無い古い記録は、違いを判定しない（contentDiffers を付けない）
+    expect(r.body).toEqual({ reservationId: 'F-EXISTING', status: 'confirmed', replayed: true });
   });
 });
 
@@ -579,6 +665,7 @@ describe('営業日・特別日config境界', () => {
       forceOpen: [OPEN_WEDNESDAY],
       forceClosed: [OPEN_THURSDAY],
       facilityClosed: [`sauna|${OPEN_WEDNESDAY}`],
+      version: 0, // 版の記録が無い古い doc は 0
     });
   });
 
@@ -812,12 +899,16 @@ describe('運営要望 2026-08-25（③キャンプ8区画 / ④職員の期間�
     expect(r.statusCode).toBe(201);
   });
 
-  it('③ 7区画3泊は成立する（483 slot・トランザクション上限の内側）', async () => {
+  it('③ 7区画3泊は冪等キー付きでも成立し、キャンセルもできる（483 slot・トランザクション上限の内側）', async () => {
     const sites = ['camp_1','camp_2','camp_3','camp_4','camp_5','camp_6','camp_7'];
-    const r = await invoke(createReservation, campBody(sites, 3));
+    const req: any = campBody(sites, 3);
+    req.headers = { 'x-idempotency-key': 'biggest-camp-1' };
+    const r = await invoke(createReservation, req);
     expect(r.statusCode).toBe(201);
     const stored = (await db.collection('reservations').doc(r.body.internalId).get()).data() as any;
     expect(stored.slots).toHaveLength(7 * 23 * 3);
+    expect((await invoke(cancelReservation, postReq({ id: r.body.internalId }))).statusCode).toBe(200);
+    expect(await countOf('slots')).toBe(0);
   });
 
   it('③ 8区画3泊(552 slot)は slots 上限で 400 になる（黙って壊れない）', async () => {
@@ -987,6 +1078,78 @@ describe('changeCampSites：区画の総入れ替えでトランザクション�
     expect(r.statusCode).toBe(200);
     const stored = (await db.collection('reservations').doc(id).get()).data() as any;
     expect(stored.roomIds.slice().sort()).toEqual(['camp_1','camp_2','camp_5','camp_6']);
+
+    // 手放した区画の枠は0件・新しい区画は本人の持ち物・空いた区画は別の予約で取れる
+    const owners = (await db.collection('slots').get()).docs.map(d => [d.id.split('|')[0], (d.data() as any).reservationId]);
+    const count = (site: string) => owners.filter(([room, owner]) => room === site && owner === id).length;
+    expect(['camp_1','camp_2','camp_3','camp_4','camp_5','camp_6'].map(count)).toEqual([69, 69, 0, 0, 69, 69]);
+    expect(owners).toHaveLength(69 * 4);
+    await createCamp(['camp_3', 'camp_4'], 3);
+  });
+
+  // 2026-12-23：区画だけ変えて請求額が元のまま残っていた（入れ替えの経路とは金額が食い違う）
+  it.each([
+    { from: 2, to: 4, nights: 1, before: 1580, after: 3160 },
+    { from: 4, to: 1, nights: 1, before: 3160, after: 790 },
+    { from: 1, to: 2, nights: 2, before: 1580, after: 3160 },
+    { from: 2, to: 2, nights: 1, before: 1580, after: 1580 }, // 場所替えだけなら変わらない
+  ])('請求額：$from 区画→$to 区画（$nights 泊）は $before 円→$after 円・履歴にも残る', async ({ from, to, nights, before, after }) => {
+    const sites = ['camp_1','camp_2','camp_3','camp_4','camp_5','camp_6','camp_7','camp_8'];
+    const id = await createCamp(sites.slice(0, from), nights);
+    expect((await resDoc(id)).pricing.total).toBe(before);
+    const r = await invoke(changeCampSites, postReq({ id, newCampSites: sites.slice(-to) }));
+    expect(r.statusCode).toBe(200);
+    const stored = await resDoc(id);
+    expect(stored.pricing.total).toBe(after);
+    expect(stored.payment).toEqual({ method: 'onsite', status: 'unpaid' }); // 支払いの記録は触らない
+    const [log] = await auditLogs(id);
+    expect(log).toMatchObject({
+      action: 'change_camp_sites',
+      before: { sitesCount: from, pricingTotal: before }, after: { sitesCount: to, pricingTotal: after },
+    });
+  });
+
+  it('請求額：料金を入れていない予約（職員の予約追加）は、区画を増やしても空のまま', async () => {
+    const id = await createCamp(['camp_1'], 1);
+    await db.collection('reservations').doc(id).update({ pricing: null });
+    expect((await invoke(changeCampSites, postReq({ id, newCampSites: ['camp_1', 'camp_2'] }))).statusCode).toBe(200);
+    expect((await resDoc(id)).pricing).toBeNull();
+    expect((await auditLogs(id))[0]).toMatchObject({ before: { pricingTotal: null }, after: { pricingTotal: null } });
+  });
+
+  it('手放す区画の枠が他の予約の持ち物なら 400 で止め、その枠を消さない', async () => {
+    const id = await createCamp(['camp_1', 'camp_2'], 1);
+    const camp2 = overnightSlots(['camp_2'], OPEN_WEDNESDAY, 1, CAMP_H);
+    await Promise.all(camp2.map(key => db.collection('slots').doc(key).update({ reservationId: 'someone-else' })));
+
+    const r = await invoke(changeCampSites, postReq({ id, newCampSites: ['camp_1'] }));
+    expect(r.statusCode).toBe(400);
+    expect(r.body.error).toBe('camp_slot_owner_mismatch');
+    expect(await countOf('slots')).toBe(46);
+    expect((await resDoc(id)).roomIds).toEqual(['camp_1', 'camp_2']);
+  });
+
+  // 2026-12-23：新規予約・入れ替えは休館日を断るのに、区画の変更だけは増やせていた
+  it('★休館日にかかる予約は、区画を増やせない（400 closed_day）。付け替え・減らすは通る', async () => {
+    const id = await createCamp(['camp_1', 'camp_2'], 2);
+    const change = (newCampSites: string[]) => invoke(changeCampSites, postReq({ id, newCampSites }));
+    await db.doc('config/business_calendar').set({ forceClosed: [addDays(OPEN_WEDNESDAY, 1)] }); // 2泊目
+
+    const before = await resDoc(id);
+    const grow = await change(['camp_1', 'camp_2', 'camp_3']);
+    expect(grow.statusCode).toBe(400);
+    expect(grow.body).toEqual({ error: 'closed_day' }); // 日付は付けない＝画面が日付だけを出してしまう
+    expect(await resDoc(id)).toEqual(before);
+    expect(await countOf('slots')).toBe(2 * 23 * 2);
+
+    expect((await change(['camp_1', 'camp_4'])).statusCode).toBe(200);
+    expect((await change(['camp_4'])).statusCode).toBe(200);
+  });
+
+  it('帰る日だけが休館なら、区画を増やせる（新規予約と同じ見方）', async () => {
+    const id = await createCamp(['camp_1'], 1);
+    await db.doc('config/business_calendar').set({ forceClosed: [addDays(OPEN_WEDNESDAY, 1)] });
+    expect((await invoke(changeCampSites, postReq({ id, newCampSites: ['camp_1', 'camp_2'] }))).statusCode).toBe(200);
   });
 
   it('1泊なら8区画の総入れ替えでも通る（368+2 writes）', async () => {
@@ -1140,6 +1303,35 @@ describe('サウナの予約締切（開始4時間前）', () => {
       },
     });
     expect(r.statusCode).toBe(201);
+  });
+
+  // 2026-12-23：開きっぱなしの画面から、もう終わった当日の枠が予約できていた
+  const roomAm = {
+    planId: 'day_27_am', roomIds: ['room_27'], slots: fixedSlots('room_27', FIXED_WEDNESDAY, [8, 9, 10, 11]),
+    startDate: FIXED_WEDNESDAY, endDate: FIXED_WEDNESDAY, nights: 0,
+    customer: { name: '山田', phone: '090-0000-0000' },
+  };
+  const tennis9 = {
+    ...roomAm, planId: 'tennis_full', roomIds: ['court_1'],
+    slots: ['court_1|' + FIXED_WEDNESDAY + '|0900', 'court_1|' + FIXED_WEDNESDAY + '|0930'],
+  };
+  it.each([
+    ['27畳の午前（〜12:00）', roomAm, '12:00', '11:59'],
+    ['テニス（〜10:00）', tennis9, '10:00', '09:59'],
+  ])('%s：終わった後は 400 booking_slot_ended・終わる前は従来どおり 201', async (_name, body, ended, open) => {
+    freezeJst(ended);
+    const r = await invoke(createReservation, postReq(body));
+    expect(r.statusCode).toBe(400);
+    expect(r.body.error).toBe('booking_slot_ended');
+    expect(await countOf('reservations')).toBe(0);
+    freezeJst(open);
+    expect((await invoke(createReservation, postReq(body))).statusCode).toBe(201);
+  });
+
+  it('終わった後でも、職員（電話で受けた分の後入力）は入れられる', async () => {
+    freezeJst('20:00');
+    asStaffCutoff();
+    expect((await invoke(createReservation, postReq(roomAm))).statusCode).toBe(201);
   });
 
   it('翌日の枠は当日の遅い時刻でも予約できる', async () => {
@@ -1297,5 +1489,256 @@ describe('createReservation — サウナの利用回数（2026-12-03 運営要�
     noVisit.headers = { authorization: 'Bearer staff' } as any;
     const r2 = await invoke(createReservation, noVisit);
     expect(r2.statusCode).toBe(201);
+  });
+});
+
+// ============================================================================
+// 2026-12-23 コードレビュー：再送（冪等キー）・応答の中身・保存する項目
+//
+// それまでキーの保存はメール送信の後だった。メールの待ち（最長で10秒台）の間に再送すると、
+// 自分の枠に当たって 409「先ほど他の方が予約」になり、別の枠を取り直して2件になり得た。
+// ============================================================================
+const RETRY_CUSTOMER = { name: 'テスト 太郎', phone: '090-1111-2222', email: 'taro@test.example' };
+const RETRY_ROUTES: [string, any][] = [
+  ['通常（27畳の午前）', {
+    planId: 'day_27_am', roomIds: ['room_27'], slots: fixedSlots('room_27', OPEN_WEDNESDAY, [8, 9, 10, 11]),
+  }],
+  ['テニス', {
+    planId: 'tennis_full', roomIds: ['court_1'],
+    slots: ['court_1|' + OPEN_WEDNESDAY + '|1000', 'court_1|' + OPEN_WEDNESDAY + '|1030'],
+  }],
+  ['ふたみの日サウナ', {
+    planId: 'plan_sauna_futami', roomIds: ['sauna_share'], guestCount: 4,
+    slots: fixedSlots('sauna_share', OPEN_WEDNESDAY, [10, 11]),
+  }],
+].map(([name, over]: any) => [name, {
+  startDate: OPEN_WEDNESDAY, endDate: OPEN_WEDNESDAY, nights: 0,
+  customer: RETRY_CUSTOMER, guests: { adult: 1, elementary: 0, child: 0 }, note: '', ...over,
+}]);
+/** ふたみの日サウナの経路に要る設定（27畳・テニスの予約には影響しない）。 */
+const setFutamiDay = () => db.doc('config/special_days').set({ sauna_capacity_days: [OPEN_WEDNESDAY] });
+const resetMailMocks = () => {
+  mailMocks.sendConfirmationEmail.mockReset().mockImplementation(async () => 'sent');
+  mailMocks.sendStaffNotification.mockReset().mockImplementation(async () => {});
+};
+const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+describe.each(RETRY_ROUTES)('同じ冪等キーの再送（実コード・%s）', (_name, body) => {
+  beforeEach(async () => { resetMailMocks(); await setFutamiDay(); });
+  afterEach(resetMailMocks);
+  const KEY = 'retry-key-0001';
+
+  it('201 → 200・同じ予約番号・予約1件・メールは送り直さない', async () => {
+    const first = await invoke(createReservation, postReq(body, KEY));
+    expect(first.statusCode).toBe(201);
+    expect(first.body).toMatchObject({ status: 'confirmed', confirmationMail: 'sent' });
+    expect(first.body.total).toBe((await resDoc(first.body.internalId)).pricing.total);
+
+    const again = await invoke(createReservation, postReq(body, KEY));
+    expect(again.statusCode).toBe(200);
+    expect(again.body).toEqual({ ...first.body, replayed: true });
+    expect(await countOf('reservations')).toBe(1);
+    expect(mailMocks.sendConfirmationEmail).toHaveBeenCalledTimes(1);
+    expect(mailMocks.sendStaffNotification).toHaveBeenCalledTimes(1);
+
+    const stored = (await db.collection('idempotency_keys').doc(KEY).get()).data() as any;
+    expect(Object.keys(stored).sort()).toEqual(['bodyHash', 'createdAt', 'expireAt', 'response']);
+    expect(stored.response).toEqual(first.body);
+  });
+
+  it('★メールを送っている間の再送も 200（自分の枠に当たって 409 にしない）', async () => {
+    mailMocks.sendConfirmationEmail.mockImplementation(async () => { await wait(1200); return 'sent'; });
+    const pending = invoke(createReservation, postReq(body, KEY));
+    while (await countOf('reservations') === 0) await wait(20); // 予約が成立した直後まで待つ
+    const again = await invoke(createReservation, postReq(body, KEY));
+    expect(again.statusCode).toBe(200);
+    // メールの結果はまだ分からないので載せない
+    expect('confirmationMail' in again.body).toBe(false);
+    const first = await pending;
+    expect(first.statusCode).toBe(201);
+    expect(again.body.reservationId).toBe(first.body.reservationId);
+    expect(mailMocks.sendConfirmationEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it('同時に2つ送っても 201 と 200・同じ予約番号・予約1件・メール1回分', async () => {
+    const results = await Promise.all([1, 2].map(() => invoke(createReservation, postReq(body, KEY))));
+    expect(results.map(r => r.statusCode).sort()).toEqual([200, 201]);
+    expect(results[0].body.reservationId).toBe(results[1].body.reservationId);
+    expect(await countOf('reservations')).toBe(1);
+    expect(mailMocks.sendConfirmationEmail).toHaveBeenCalledTimes(1);
+  }, CONCURRENT_TIMEOUT_MS);
+
+  it('同じキーで連絡先・備考を変えた再送：200 のまま contentDiffers。保存は最初の内容', async () => {
+    const first = await invoke(createReservation, postReq(body, KEY));
+    const changed = { ...body, note: '遅れます', customer: { ...RETRY_CUSTOMER, email: 'other@test.example' } };
+    const again = await invoke(createReservation, postReq(changed, KEY));
+    expect(again.statusCode).toBe(200);
+    expect(again.body).toMatchObject({ reservationId: first.body.reservationId, replayed: true, contentDiffers: true });
+    expect(await resDoc(first.body.internalId)).toMatchObject({ note: null, customer: RETRY_CUSTOMER });
+    expect(mailMocks.sendConfirmationEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it('予約が成立しなければ（枠の競合）キーも残らない＝空いてから同じキーで取り直せる', async () => {
+    const [slotKey] = body.slots;
+    const blocker = db.collection(body.planId === 'tennis_full' ? 'tennis_slots' : 'slots').doc(slotKey);
+    await blocker.set({ reservationId: 'someone-else' });
+    expect((await invoke(createReservation, postReq(body, KEY))).statusCode).toBe(409);
+    expect(await countOf('idempotency_keys')).toBe(0);
+    expect(await countOf('reservations')).toBe(0);
+    await blocker.delete();
+    expect((await invoke(createReservation, postReq(body, KEY))).statusCode).toBe(201);
+  });
+
+  it('★取り消した後の再送：枠が空いていれば新しい予約 201・以後の再送はその予約を返す', async () => {
+    const first = await invoke(createReservation, postReq(body, KEY));
+    expect((await invoke(cancelReservation, postReq({ id: first.body.internalId }))).statusCode).toBe(200);
+
+    const again = await invoke(createReservation, postReq(body, KEY));
+    expect(again.statusCode).toBe(201);
+    expect(again.body.internalId).not.toBe(first.body.internalId);
+    expect((await resDoc(first.body.internalId)).status).toBe('cancelled');
+    expect((await resDoc(again.body.internalId)).status).toBe('confirmed');
+    expect(mailMocks.sendConfirmationEmail).toHaveBeenCalledTimes(2);
+
+    const third = await invoke(createReservation, postReq(body, KEY));
+    expect(third.statusCode).toBe(200);
+    expect(third.body).toEqual({ ...again.body, replayed: true });
+  });
+
+  it('★取り消した後の再送：別の人が枠を取っていれば 409（「成立しています」と答えない）', async () => {
+    const first = await invoke(createReservation, postReq(body, KEY));
+    await invoke(cancelReservation, postReq({ id: first.body.internalId }));
+    expect((await invoke(createReservation, postReq(body))).statusCode).toBe(201);
+    const again = await invoke(createReservation, postReq(body, KEY));
+    expect(again.statusCode).toBe(409);
+    expect(again.body.error).toBe('slot_conflict');
+    expect(await countOf('reservations')).toBe(2);
+  });
+
+  it('キーが無ければ従来どおり（2通目は 409・キーは保存しない）', async () => {
+    expect((await invoke(createReservation, postReq(body))).statusCode).toBe(201);
+    expect((await invoke(createReservation, postReq(body))).statusCode).toBe(409);
+    expect(await countOf('idempotency_keys')).toBe(0);
+  });
+
+  it('確認メールが失敗しても予約は 201 で成立し、confirmationMail:failed。再送にも同じ結果', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    mailMocks.sendConfirmationEmail.mockImplementation(async () => { throw new Error('smtp down'); });
+    const first = await invoke(createReservation, postReq(body, KEY));
+    expect(first.statusCode).toBe(201);
+    expect(first.body.confirmationMail).toBe('failed');
+    expect((await invoke(createReservation, postReq(body, KEY))).body.confirmationMail).toBe('failed');
+    expect((await resDoc(first.body.internalId)).status).toBe('confirmed');
+    jest.restoreAllMocks();
+  });
+});
+
+describe('createReservation の応答とログ・保存する項目（2026-12-23 レビュー）', () => {
+  const [, roomBody] = RETRY_ROUTES[0];
+  beforeEach(resetMailMocks);
+  afterEach(() => { jest.restoreAllMocks(); resetMailMocks(); isStaffMock.mockImplementation(async () => false); });
+
+  it('total：改ざんした申告でもサーバの金額を返す／料金を計算しない職員の予約追加は null', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    const web = await invoke(createReservation, postReq({ ...roomBody, pricing: { total: 1 } }));
+    expect(web.body.total).toBe(1790);
+    isStaffMock.mockImplementation(async () => true);
+    const staff = await invoke(createReservation, postReq({
+      ...roomBody, planId: 'day_27_pm', slots: fixedSlots('room_27', OPEN_WEDNESDAY, [12, 13, 14, 15, 16]), pricing: null,
+    }));
+    expect(staff.statusCode).toBe(201);
+    expect(staff.body.total).toBeNull();
+  });
+
+  it('confirmationMail：送らなかった時は skipped', async () => {
+    mailMocks.sendConfirmationEmail.mockImplementation(async () => 'skipped');
+    const r = await invoke(createReservation, postReq({ ...roomBody, customer: { name: '山田', phone: '090-0000-0000' } }));
+    expect(r.body.confirmationMail).toBe('skipped');
+  });
+
+  it('customer は決まった項目だけ保存する（知らない項目は捨てる・今の画面の中身はそのまま残る）', async () => {
+    const fromScreen = {
+      ...RETRY_CUSTOMER, kana: 'テスト タロウ', zip: '799-3201', address1: '愛媛県伊予市双海町', address2: '', isMember: false,
+    };
+    const r = await invoke(createReservation, postReq({
+      ...roomBody, customer: { ...fromScreen, blob: 'x'.repeat(10000), nested: { a: 1 } },
+    }));
+    expect(r.statusCode).toBe(201);
+    expect((await resDoc(r.body.internalId)).customer).toEqual(fromScreen);
+  });
+
+  it('ログに氏名・電話・メールを出さない（予約と取り消し）', async () => {
+    const lines: string[] = [];
+    for (const m of ['log', 'warn', 'error'] as const) {
+      jest.spyOn(console, m).mockImplementation((...args: any[]) => { lines.push(args.map(String).join(' ')); });
+    }
+    const r = await invoke(createReservation, postReq(roomBody));
+    await invoke(cancelReservation, postReq({ id: r.body.internalId }));
+    const all = lines.join('\n');
+    expect(all).toContain('reservation.create');
+    expect(all).toContain('reservation.cancel');
+    for (const pii of [RETRY_CUSTOMER.name, RETRY_CUSTOMER.phone, RETRY_CUSTOMER.email]) expect(all).not.toContain(pii);
+  });
+
+  it.each([['公開', false], ['職員', true]])('昨日の日付は %s でも 400 booking_in_past（予約も枠も作らない）', async (_n, staff) => {
+    isStaffMock.mockImplementation(async () => staff);
+    const yesterday = addDays(new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10), -1);
+    const r = await invoke(createReservation, postReq({
+      ...roomBody, slots: fixedSlots('room_27', yesterday, [8, 9, 10, 11]), startDate: yesterday, endDate: yesterday,
+    }));
+    expect(r.statusCode).toBe(400);
+    expect(r.body.error).toBe('booking_in_past');
+    expect(await countOf('reservations') + await countOf('slots')).toBe(0);
+  });
+
+  it.each([
+    ['1名', { guestCount: 1 }], ['9名', { guestCount: 9 }], ['小数', { guestCount: 8.5 }], ['文字列', { guestCount: '4' }],
+    ['未指定で adult が9', { guestCount: undefined, guests: { adult: 9, elementary: 0, child: 0 } }],
+  ])('ふたみの日サウナの人数は2〜8名：%s は 400 invalid_guest_count', async (_n, over) => {
+    await setFutamiDay();
+    const [, futami] = RETRY_ROUTES[2];
+    const r = await invoke(createReservation, postReq({ ...futami, ...over }));
+    expect(r.statusCode).toBe(400);
+    expect(r.body.error).toBe('invalid_guest_count');
+    expect(await countOf('reservations') + await countOf('slots')).toBe(0);
+    expect((await invoke(createReservation, postReq({ ...futami, guestCount: 8 }))).statusCode).toBe(201);
+  });
+});
+
+describe('listReservations（職員の予約一覧）', () => {
+  const list = async (query: any) => {
+    const r = await invoke(listReservations, { method: 'GET', query, headers: {}, body: {} });
+    expect(r.statusCode).toBe(200);
+    expect(r.body.count).toBe(r.body.reservations.length);
+    return r.body.reservations.map((x: any) => x.id).sort();
+  };
+  beforeEach(async () => {
+    const at = admin.firestore.Timestamp.fromMillis(1_800_000_000_000);
+    const add = (id: string, startDate: string, endDate: string, status = 'confirmed') =>
+      db.collection('reservations').doc(id).set({ startDate, endDate, status, updatedAt: at });
+    await Promise.all([
+      add('stay3', '2027-01-06', '2027-01-09'), add('day', '2027-01-08', '2027-01-08'),
+      add('gone', '2027-01-08', '2027-01-08', 'cancelled'), add('later', '2027-02-01', '2027-02-02'),
+    ]);
+  });
+
+  it('date：連泊をまたぐ日でも出る（開始日 <= 日付 <= 終了日）', async () => {
+    expect(await list({ date: '2027-01-08' })).toEqual(['day', 'gone', 'stay3']);
+    expect(await list({ date: '2027-01-07' })).toEqual(['stay3']);
+  });
+
+  it('from・to は開始日で絞る（両端を含む）', async () => {
+    expect(await list({ from: '2027-01-08', to: '2027-02-01' })).toEqual(['day', 'gone', 'later']);
+  });
+
+  it('status で絞る・条件なしは全件', async () => {
+    expect(await list({ status: 'cancelled' })).toEqual(['gone']);
+    expect(await list({})).toHaveLength(4);
+  });
+
+  it('応答の形：id と、画面が読む updatedAt（_seconds）が入る', async () => {
+    const r = await invoke(listReservations, { method: 'GET', query: { status: 'cancelled' }, headers: {}, body: {} });
+    const [item] = JSON.parse(JSON.stringify(r.body.reservations));
+    expect(item).toMatchObject({ id: 'gone', startDate: '2027-01-08', updatedAt: { _seconds: 1_800_000_000 } });
   });
 });

@@ -194,6 +194,20 @@ run('day_xx_daytime (室別 日中通し 8:30-17:00)', () => {
   ].every(Boolean);
 });
 
+// === 室別 日帰り 時間帯別 (2026-12-23 追加) ===
+// 請求額はサーバが pricing.json で計算するが、画面に出る金額だけがずれても気づけなかった。
+run('day_xx_am/pm/eve/all (室別 時間帯別)', () => {
+  const rooms = { '27': 'twentySeven', exp: 'experience', train: 'training' };
+  const results = [];
+  for (const [prefix, key] of Object.entries(rooms)) {
+    for (const band of ['am', 'pm', 'eve', 'all']) {
+      const id = `day_${prefix}_${band}`;
+      results.push(check(`${id}.basePrice`, pricing.roomDay[key][band], extractPlan(id).basePrice));
+    }
+  }
+  return results.every(Boolean);
+});
+
 // === 平日割の実装確認 ===
 run('平日割の実装確認', () => {
   // 新実装: 料金表の固定値を使う。PLANS に weekdayDiscountResident/weekdayDiscountNonResident が設定され、
@@ -260,7 +274,9 @@ run('利用人数目安の上限設定', () => {
 run('sauna (サウナ料金・オプション)', () => {
   const plan = extractPlan('sauna_1');
   const spec = pricing.sauna;
-  const ok1 = check('basePrice', spec.base.price, plan.basePrice);
+  const ok1 = ['sauna_1', 'sauna_2', 'sauna_3', 'sauna_4']
+    .map(id => check(`${id}.basePrice`, spec.base.price, extractPlan(id).basePrice))
+    .every(Boolean);
   // extras からオプション料金を取得
   const parseExtra = (id) => {
     const re = new RegExp(`id:\\s*'${id}'[^}]*price:\\s*(\\d+)`);
@@ -271,6 +287,12 @@ run('sauna (サウナ料金・オプション)', () => {
   const ok3 = check('tarpTent', spec.options.tarpTent.price, parseExtra('tarp_tent'));
   const ok4 = check('ice', spec.options.ice.price, parseExtra('ice'));
   return [ok1, ok2, ok3, ok4].every(Boolean);
+});
+
+// === ふたみの日の1人単価 (2026-12-23 追加) ===
+run('FUTAMI_DAY_PRICE (ふたみの日サウナ)', () => {
+  const m = html.match(/\bFUTAMI_DAY_PRICE\s*=\s*(\d+)/);
+  return check('FUTAMI_DAY_PRICE', pricing.sauna.futamiDay.price, m ? parseInt(m[1], 10) : null);
 });
 
 // === 職員画面のサウナ料金（2026-09-02 追加）===

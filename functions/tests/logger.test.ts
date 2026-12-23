@@ -68,6 +68,15 @@ describe('logMailFailure', () => {
     expect(entry.reservationId).toBe('r1');
   });
 
+  it('メールサーバの返事に入っている宛先は出さない（理由は読める）', () => {
+    const cap = captureConsole('error');
+    logMailFailure('staff', { reservationId: 'r1' }, reqMock())(
+      new Error("Can't send mail: 550 5.1.1 <taro@example.com>: unknown; a@example.com,b@example.com rejected"));
+    cap.restore();
+    expect(cap.captured[0]).not.toContain('example.com');
+    expect(JSON.parse(cap.captured[0]).error).toBe("Can't send mail: 550 5.1.1 <***>: unknown; ***,*** rejected");
+  });
+
   it('staff / cancellation も同様に kind ごとに action が変わる', () => {
     const cap = captureConsole('error');
     logMailFailure('staff', { reservationId: 's1', kind: 'new' }, reqMock())(new Error('x'));

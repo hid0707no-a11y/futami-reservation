@@ -1,4 +1,10 @@
-import { canonicalizeReservation, lodgeConflictGroups } from '../src/lib/reservationPlans';
+import {
+  RESERVATION_PLAN_RULES,
+  canonicalizeReservation,
+  lodgeConflictGroups,
+  lodgeConflictKeys,
+  lodgeMidDaysFromOwners,
+} from '../src/lib/reservationPlans';
 
 const STAY_HOURS = [16,17,18,19,20,21,22,23,0,1,2,3,4,5,6,7,8,9];
 const CAMP_HOURS = [14,15,16,17,18,19,20,21,22,23,0,1,2,3,4,5,6,7,8,9,10,11,12];
@@ -279,6 +285,8 @@ describe('canonicalizeReservation', () => {
 // lodge_day の [10..15] と1つも重ならない＝slot キーの排他をすり抜けて
 // 宿泊中のロッジを日帰り客に売れてしまう。lodgeConflictGroups がその穴を塞ぐ。
 describe('lodgeConflictGroups：ロッジの二重予約を防ぐ', () => {
+  const dayHourGroups = (room: string, date: string) => [10, 11, 12, 13, 14, 15].map(h => [`${room}|${date}|${h}`]);
+
   // まず穴の存在そのものを固定する（この前提が変わったら設計を見直す）
   it('前提：連泊の中日には 10-15時 の slot が生成されない', () => {
     const r = canonicalizeReservation({
@@ -315,8 +323,9 @@ describe('lodgeConflictGroups：ロッジの二重予約を防ぐ', () => {
 
   it('lodge_stay：自分の中日に既存の日帰りがあれば競合（逆方向も塞ぐ）', () => {
     // 2026-09-10 から2泊 → 中日は 09-11 のみ（09-12 はチェックアウト日なので対象外）
+    // 日帰りは1時間から選べるので、10〜15時の **どの1時間** でも当たること（1キー1グループ＝OR）
     const groups = lodgeConflictGroups('lodge_stay', ['lodge_a'], '2026-09-10', '2026-09-12');
-    expect(groups).toEqual([['lodge_a|2026-09-11|10']]);
+    expect(groups).toEqual(dayHourGroups('lodge_a', '2026-09-11'));
   });
 
   it('lodge_stay：1泊は中日が無いので追加チェック無し', () => {
@@ -325,7 +334,7 @@ describe('lodgeConflictGroups：ロッジの二重予約を防ぐ', () => {
 
   it('lodge_stay：3泊なら中日2日ぶん', () => {
     const groups = lodgeConflictGroups('lodge_stay', ['lodge_b'], '2026-09-10', '2026-09-13');
-    expect(groups).toEqual([['lodge_b|2026-09-11|10'], ['lodge_b|2026-09-12|10']]);
+    expect(groups).toEqual([...dayHourGroups('lodge_b', '2026-09-11'), ...dayHourGroups('lodge_b', '2026-09-12')]);
   });
 
   it('ロッジ以外のプラン・部屋では追加チェックを出さない', () => {
@@ -336,12 +345,69 @@ describe('lodgeConflictGroups：ロッジの二重予約を防ぐ', () => {
 
   it('月をまたぐ連泊でも中日を正しく数える', () => {
     const groups = lodgeConflictGroups('lodge_stay', ['lodge_a'], '2026-09-29', '2026-10-02');
-    expect(groups).toEqual([['lodge_a|2026-09-30|10'], ['lodge_a|2026-10-01|10']]);
+    expect(groups).toEqual([...dayHourGroups('lodge_a', '2026-09-30'), ...dayHourGroups('lodge_a', '2026-10-01')]);
+  });
+
+  it('連泊の中日に見る時間は、日帰りで選べる時間（lodge_day の hours）と同じ', () => {
+    const hours = lodgeConflictGroups('lodge_stay', ['lodge_a'], '2026-09-10', '2026-09-12')
+      .map(([key]) => Number(key.split('|')[2]));
+    expect(hours).toEqual(RESERVATION_PLAN_RULES.lodge_day.hours);
+  });
+});
+
+describe('lodgeConflictKeys：持ち主まで見て競合を決める（2026-12-23）', () => {
+  const D = '2026-09-11';
+  const dayGroups = lodgeConflictGroups('lodge_day', ['lodge_a'], D, D);
+  const owners = (entries: Record<string, string>) => new Map(Object.entries(entries));
+
+  it('連泊の中日（朝も夕も同じ予約）は競合', () => {
+    expect(lodgeConflictKeys(dayGroups, owners({ [`lodge_a|${D}|9`]: 'r1', [`lodge_a|${D}|16`]: 'r1' })))
+      .toEqual([`lodge_a|${D}|9`, `lodge_a|${D}|16`]);
+  });
+
+  it('★入れ替わり日（朝に発つ客と夕に来る客が別の予約）は競合にしない', () => {
+    expect(lodgeConflictKeys(dayGroups, owners({ [`lodge_a|${D}|9`]: 'r1', [`lodge_a|${D}|16`]: 'r2' }))).toEqual([]);
+  });
+
+  it('朝だけ・夕だけ・空きは競合にしない', () => {
+    expect(lodgeConflictKeys(dayGroups, owners({ [`lodge_a|${D}|9`]: 'r1' }))).toEqual([]);
+    expect(lodgeConflictKeys(dayGroups, owners({ [`lodge_a|${D}|16`]: 'r1' }))).toEqual([]);
+    expect(lodgeConflictKeys(dayGroups, owners({}))).toEqual([]);
+  });
+
+  it('連泊側：日帰りが1時間でもあれば、その枠だけを競合として返す', () => {
+    const stayGroups = lodgeConflictGroups('lodge_stay', ['lodge_a'], '2026-09-10', '2026-09-12');
+    expect(lodgeConflictKeys(stayGroups, owners({ [`lodge_a|${D}|14`]: 'r1', [`lodge_a|${D}|15`]: 'r1' })))
+      .toEqual([`lodge_a|${D}|14`, `lodge_a|${D}|15`]);
+  });
+});
+
+describe('lodgeMidDaysFromOwners：空き状況 API に載せる中日の一覧', () => {
+  const stay = (room: string, start: string, nights: number, id: string): [string, string][] =>
+    overnightSlots([room], start, nights, STAY_HOURS).map(key => [key, id]);
+
+  it('3泊なら中日2日ぶん。チェックイン日・チェックアウト日は入らない', () => {
+    expect(lodgeMidDaysFromOwners(new Map(stay('lodge_a', '2027-01-08', 3, 'r1'))))
+      .toEqual(['lodge_a|2027-01-09', 'lodge_a|2027-01-10']);
+  });
+
+  it('1泊＋1泊（別の予約）の入れ替わり日は入らない／部屋は混ぜない', () => {
+    expect(lodgeMidDaysFromOwners(new Map([
+      ...stay('lodge_a', '2027-01-08', 1, 'r1'), ...stay('lodge_a', '2027-01-09', 1, 'r2'),
+      ...stay('lodge_b', '2027-01-08', 2, 'r3'),
+    ]))).toEqual(['lodge_b|2027-01-09']);
+  });
+
+  it('ロッジ以外の連泊は入らない・空なら空・予約IDは出さない', () => {
+    expect(lodgeMidDaysFromOwners(new Map(stay('room_27', '2027-01-08', 3, 'secret-id')))).toEqual([]);
+    expect(lodgeMidDaysFromOwners(new Map())).toEqual([]);
+    expect(JSON.stringify(lodgeMidDaysFromOwners(new Map(stay('lodge_a', '2027-01-08', 2, 'secret-id')))))
+      .not.toContain('secret-id');
   });
 });
 
 // index.html はビルドが無くサーバ定数を import できないため、getMaxNights() の transactionCap に
-// 499 を直書きしている。ここで constants.ts の MAX_SLOTS_PER_RESERVATION と突き合わせて
+// 498 を直書きしている。ここで constants.ts の MAX_SLOTS_PER_RESERVATION と突き合わせて
 // 片方だけ変えられた事故を止める（2026-08-26）。
 describe('index.html の transactionCap がサーバの MAX_SLOTS_PER_RESERVATION と一致する', () => {
   it('Math.floor(<MAX> / ...) の形で同じ数字を持つ', () => {

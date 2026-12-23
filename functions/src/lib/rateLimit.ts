@@ -19,6 +19,7 @@ export const RATE_LIMITS: Record<string, number> = {
   listReservations: 30,
   availability: 60,
   futamiDays: 30,
+  triggerSyncToSheets: 5,   // 1回で予約を全件読み、スプシを書き直すので少なくする
   default: 60,
 };
 

@@ -13,6 +13,7 @@ if (!admin.apps.length) {
 const db = admin.firestore();
 
 import { checkRateLimitFs } from '../../src/lib/rateLimitFirestore';
+import { clearFirestore } from './helpers/clearFirestore';
 
 function makeRes() {
   const headers: Record<string, string> = {};
@@ -33,10 +34,7 @@ const reqMock = (ip: string = '203.0.113.50') => ({
 
 describe('rateLimitFirestore integration (emulator)', () => {
   beforeEach(async () => {
-    await fetch(
-      'http://127.0.0.1:8080/emulator/v1/projects/futami-yoyaku-492607/databases/(default)/documents',
-      { method: 'DELETE' }
-    ).catch(() => { /* noop */ });
+    await clearFirestore(db);
   });
 
   it('単一リクエストで Firestore に rate_limits/{ip|endpoint|minute} ドキュメントが作成される', async () => {

@@ -5,12 +5,21 @@
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const Availability = require('../../assets/js/availability.js');
 
+import { execFileSync } from 'child_process';
 import {
   BusinessCalendar,
   businessCalendarFromData,
   findClosedFacilitySlot,
   isFacilitySlotClosed as serverIsFacilitySlotClosed,
 } from '../src/lib/businessDays';
+import { isBookingSlotEnded } from '../src/lib/bookingCutoff';
+import {
+  RESERVATION_PLAN_RULES,
+  canonicalizeReservation,
+  lodgeConflictGroups,
+  lodgeConflictKeys,
+  lodgeMidDaysFromOwners,
+} from '../src/lib/reservationPlans';
 
 const level = (free: number, total: number): string =>
   Availability.dayAvailabilityLevel(free, total);
@@ -418,3 +427,347 @@ describe('休館日前日の宿泊はチェックアウト 8:00（2026-10-21 運
       .toBe('チェックアウト日の10月27日は休館日のため、チェックアウトは午前8:00となります（通常は10:00）。ご了承のうえご予約ください。');
   });
 });
+
+// ─────────────────────────────────────────────
+// 2026-12-23：確認へ進む前の点検・ロッジの中日・前泊のチェックアウト日
+// サーバに同じ判定がある物は、同じ入力で同じ答えになることを突き合わせる。
+// ─────────────────────────────────────────────
+
+const hoursOf = (from: number, to: number): number[] =>
+  Array.from({ length: to - from + 1 }, (_, i) => from + i);
+const slotKeysOf = (room: string, date: string, hours: Array<number | string>): string[] =>
+  hours.map(h => `${room}|${date}|${h}`);
+const nextDay = (date: string, n: number): string =>
+  new Date(Date.parse(date + 'T00:00:00Z') + n * 86400e3).toISOString().slice(0, 10);
+
+describe('枠が終わったかの判定（areSlotsEnded）', () => {
+  const day = '2026-12-24';
+  const jst = (time: string, date = day): Date => new Date(`${date}T${time}:00+09:00`);
+
+  it('最後の枠の終わりちょうどから「終了」。始まった後・終わる前は終了ではない', () => {
+    expect(Availability.areSlotsEnded(day, [8, 9, 10, 11], jst('08:30'))).toBe(false);
+    expect(Availability.areSlotsEnded(day, [8, 9, 10, 11], jst('11:59'))).toBe(false);
+    expect(Availability.areSlotsEnded(day, [8, 9, 10, 11], jst('12:00'))).toBe(true);
+    expect(Availability.areSlotsEnded(day, ['0900', '0930'], jst('09:59'))).toBe(false);
+    expect(Availability.areSlotsEnded(day, ['0900', '0930'], jst('10:00'))).toBe(true);
+  });
+
+  it('★サーバの isBookingSlotEnded と同じ答え（前日・当日・翌日の30分ごと）', () => {
+    const cases: Array<[string, Array<number | string>]> = [
+      ['room_27', hoursOf(8, 11)], ['room_27', hoursOf(8, 21)], ['lodge_a', [10]], ['sauna', [12, 13, 14]],
+      ['court_1', ['0830', '0900']], ['court_1', ['2100', '2130']],
+    ];
+    for (const [room, hours] of cases) {
+      for (let min = -1440; min <= 2880; min += 30) {
+        const now = new Date(jst('00:00').getTime() + min * 60000);
+        expect([room, hours, min, Availability.areSlotsEnded(day, hours, now)])
+          .toEqual([room, hours, min, isBookingSlotEnded(slotKeysOf(room, day, hours), now)]);
+      }
+    }
+  });
+
+  it('読めない入力では止めない', () => {
+    for (const hours of [[], null, ['x'], 'hourly']) {
+      expect(Availability.areSlotsEnded(day, hours, jst('23:59'))).toBe(false);
+    }
+    expect(Availability.areSlotsEnded('', [8], jst('23:59'))).toBe(false);
+  });
+});
+
+describe('日帰り・サウナを止める理由（bookingBlockReason）', () => {
+  const day = '2027-01-15';
+  const reason = (over: Record<string, any> = {}) => Availability.bookingBlockReason({
+    roomIds: ['room_27'], date: day, hours: [8, 9, 10, 11], now: new Date('2026-12-23T09:00:00+09:00'),
+    isSauna: false, isStaff: false, occupied: new Set(), facilityClosed: [], ...over,
+  });
+
+  it('空いていれば止めない。別の部屋・別の時間の予約では止めない', () => {
+    expect(reason()).toBeNull();
+    expect(reason({ occupied: new Set([`room_exp|${day}|8`, `room_27|${day}|12`]) })).toBeNull();
+  });
+  it('1枠でも埋まっていれば予約済み（選んだ部屋のどれかが埋まっていても同じ）', () => {
+    expect(reason({ occupied: new Set([`room_27|${day}|11`]) })).toBe('taken');
+    expect(reason({ roomIds: ['room_6_1', 'room_6_2'], occupied: new Set([`room_6_2|${day}|8`]) })).toBe('taken');
+  });
+  it('サウナは通常（sauna）とふたみの日（sauna_share）のどちらの枠でも予約済み', () => {
+    const occupied = new Set([`sauna_share|${day}|10`]);
+    expect(reason({ roomIds: ['sauna'], hours: [10, 11], isSauna: true, occupied })).toBe('taken');
+    expect(reason({ roomIds: ['sauna_share'], hours: [15, 16], isSauna: true, occupied: new Set([`sauna|${day}|15`]) })).toBe('taken');
+  });
+  it('受付停止・終了済み。職員は終了済みでは止めないが、停止と予約済みでは止める', () => {
+    const facilityClosed = [`room_27|${day}`];
+    const ended = new Date(`${day}T12:00:00+09:00`);
+    expect(reason({ facilityClosed })).toBe('closed');
+    expect(reason({ facilityClosed, isStaff: true })).toBe('closed');
+    expect(reason({ now: ended })).toBe('ended');
+    expect(reason({ now: ended, isStaff: true })).toBeNull();
+    expect(reason({ isStaff: true, occupied: new Set([`room_27|${day}|8`]) })).toBe('taken');
+  });
+});
+
+describe('時間を選ぶプランで、もう予約できない時間（blockedHours）', () => {
+  const day = '2027-01-15';
+  const blocked = (over: Record<string, any>) => Availability.blockedHours({
+    roomIds: ['court_1'], date: day, hours: [], now: new Date('2026-12-23T09:00:00+09:00'),
+    isStaff: false, occupied: new Set(), facilityClosed: [], lodgeMidDays: new Set(), ...over,
+  });
+
+  it('テニスは前半・後半どちらの30分が埋まっていても外す。選んだコートのどれかでも同じ', () => {
+    const hours = ['0830', '0900', '1000', '2100'];
+    expect(blocked({ hours, occupied: new Set([`court_1|${day}|0930`]) })).toEqual(['0900']);
+    expect(blocked({ hours, roomIds: ['court_1', 'court_2'], occupied: new Set([`court_2|${day}|2130`]) })).toEqual(['2100']);
+    expect(blocked({ hours, occupied: new Set([`court_3|${day}|0900`]) })).toEqual([]);
+  });
+  it('停止した時間・終わった時間も外す（職員は終わった時間を残す）', () => {
+    const now = new Date(`${day}T10:00:00+09:00`);
+    expect(blocked({ hours: ['0900', '0930', '1500'], facilityClosed: [`court_1|${day}|15`] })).toEqual(['1500']);
+    expect(blocked({ hours: ['0900', '0930', '1500'], now })).toEqual(['0900']); // 0930 は始まっているだけ＝残す
+    expect(blocked({ hours: ['0900', '0930', '1500'], now, isStaff: true })).toEqual([]);
+  });
+  it('ロッジは、連泊の中日なら全部外す', () => {
+    const lodge = { roomIds: ['lodge_a'], hours: [10, 13] };
+    expect(blocked({ ...lodge, occupied: new Set([`lodge_a|${day}|13`]) })).toEqual([13]);
+    expect(blocked({ ...lodge, lodgeMidDays: new Set([`lodge_a|${day}`]) })).toEqual([10, 13]);
+    expect(blocked({ ...lodge, lodgeMidDays: new Set([`lodge_b|${day}`]) })).toEqual([]);
+  });
+});
+
+describe('★ロッジの中日：画面とサーバが同じ答えを出す', () => {
+  const START = '2027-01-08';
+  /** 連泊1件ぶんの枠（チェックイン16時・翌朝9時台まで） */
+  const stay = (room: string, start: string, nights: number): string[] =>
+    hoursOf(0, nights - 1).flatMap(n => [
+      ...slotKeysOf(room, nextDay(start, n), hoursOf(16, 23)), ...slotKeysOf(room, nextDay(start, n + 1), hoursOf(0, 9)),
+    ]);
+  const serverBlocks = (plan: string, room: string, start: string, nights: number, owners: Map<string, string>): boolean =>
+    lodgeConflictKeys(lodgeConflictGroups(plan, [room], start, nextDay(start, nights)), owners).length > 0;
+
+  it('連泊：日帰りがどの日のどの1時間でも、サーバと一致する', () => {
+    const dayHours = RESERVATION_PLAN_RULES.lodge_day.hours as number[];
+    for (const nights of [1, 2, 3]) {
+      for (let d = 0; d <= nights; d++) {
+        for (const hour of dayHours) {
+          const key = `lodge_a|${nextDay(START, d)}|${hour}`;
+          const front = Availability.isLodgeStayBlocked(new Set([key]), 'lodge_a', START, nights);
+          expect([nights, key, front]).toEqual([nights, key, serverBlocks('lodge_stay', 'lodge_a', START, nights, new Map([[key, 'r1']]))]);
+          expect(Availability.isLodgeStayBlocked(new Set([key]), 'lodge_b', START, nights)).toBe(false);
+        }
+      }
+    }
+  });
+
+  it('ロッジ以外の部屋では何も止めない', () => {
+    expect(Availability.isLodgeStayBlocked(new Set(['room_27|2027-01-09|10']), 'room_27', START, 3)).toBe(false);
+  });
+
+  it('日帰り：サーバが返す中日の印を見れば、サーバの判定と一致する（入れ替わり日は受けられる）', () => {
+    // A棟＝3泊の1件／B棟＝1泊ずつ別の予約が続く
+    const owners = new Map<string, string>([
+      ...stay('lodge_a', START, 3).map(k => [k, 'r1'] as [string, string]),
+      ...stay('lodge_b', START, 1).map(k => [k, 'r2'] as [string, string]),
+      ...stay('lodge_b', nextDay(START, 1), 1).map(k => [k, 'r3'] as [string, string]),
+    ]);
+    const midDays = new Set(lodgeMidDaysFromOwners(owners));
+    expect([...midDays]).toEqual(['lodge_a|2027-01-09', 'lodge_a|2027-01-10']);
+    for (const room of ['lodge_a', 'lodge_b']) {
+      for (let d = -1; d <= 4; d++) {
+        const date = nextDay(START, d);
+        expect([room, date, Availability.isLodgeMidDay(midDays, room, date)])
+          .toEqual([room, date, serverBlocks('lodge_day', room, date, 0, owners)]);
+      }
+    }
+  });
+
+  it('自分の予約の枠から取り出した中日は、サーバが返す印と同じ書き方（職員の変更で印を外すため）', () => {
+    for (const nights of [1, 2, 3]) {
+      const slots = stay('lodge_b', START, nights);
+      expect(Availability.lodgeMidDaysFromSlots(slots))
+        .toEqual(lodgeMidDaysFromOwners(new Map(slots.map(k => [k, 'r1'] as [string, string]))));
+    }
+    expect(Availability.lodgeMidDaysFromSlots(['room_27|2027-01-09|9', 'room_27|2027-01-09|16'])).toEqual([]);
+    expect(Availability.lodgeMidDaysFromSlots(undefined)).toEqual([]);
+  });
+
+  it('印が無い（古いサーバ）なら、中日ではない扱い', () => {
+    expect(Availability.isLodgeMidDay(new Set(), 'lodge_a', '2027-01-09')).toBe(false);
+    expect(Availability.isLodgeMidDay(undefined, 'lodge_a', '2027-01-09')).toBe(false);
+  });
+});
+
+describe('★終日停止とチェックアウト日：画面とサーバ（findClosedFacilitySlot の3引数）が同じ答えを出す', () => {
+  const START = '2027-01-08';
+  const plans: Array<[string, string]> = [['stay_27', 'room_27'], ['lodge_stay', 'lodge_a'], ['camp_stay', 'camp_1']];
+
+  it.each(plans)('%s：前日〜翌々日の終日・時間指定の停止', (planId, room) => {
+    const hours = RESERVATION_PLAN_RULES[planId].hours as number[];
+    for (const nights of [1, 2]) {
+      const slots = hoursOf(0, nights - 1).flatMap(n =>
+        hours.map(h => `${room}|${nextDay(START, h < hours[0] ? n + 1 : n)}|${h}`));
+      const result = canonicalizeReservation({
+        planId, roomIds: [room], slots, startDate: START, endDate: nextDay(START, nights), nights,
+      });
+      if (!result.ok) throw new Error(JSON.stringify(result));
+      for (let d = -1; d <= nights + 1; d++) {
+        for (const suffix of ['', '|8', '|14', '|20']) {
+          const entry = `${room}|${nextDay(START, d)}${suffix}`;
+          const cal = businessCalendarFromData({ facilityClosed: [entry] });
+          const front = slots.some(k => {
+            const [r, date, hour] = k.split('|');
+            return Availability.isFacilitySlotClosed([entry], r, date, hour, nextDay(START, nights));
+          });
+          expect([nights, entry, front])
+            .toEqual([nights, entry, findClosedFacilitySlot(result.value.slots, cal, result.value.serviceDates) !== null]);
+        }
+      }
+    }
+  });
+});
+
+describe('サウナの人数の範囲（clampSaunaGuests）', () => {
+  it('ふたみの日は2〜8名・通常は1〜8名', () => {
+    expect([0, 1, 2, 8, 9].map(n => Availability.clampSaunaGuests(n, true))).toEqual([2, 2, 2, 8, 8]);
+    expect([0, 1, 2, 8, 9].map(n => Availability.clampSaunaGuests(n, false))).toEqual([1, 1, 2, 8, 8]);
+  });
+});
+
+describe('完了画面に出す内容の決め方（readSubmitResult）', () => {
+  const A = { body: 'A', view: { name: 'a' }, tries: 1 };
+  const B = { body: 'B', view: { name: 'b' }, tries: 1 };
+  const read = (status: number, data: any, body: string, sent: any[], isChange = false) =>
+    Availability.readSubmitResult(status, data, body, sent, isChange);
+
+  it('新しく成立した時は、今回の内容', () => {
+    expect(read(201, {}, 'A', [A])).toEqual({ differs: false, view: A.view });
+    expect(read(201, {}, 'B', [A, B])).toEqual({ differs: false, view: B.view });
+  });
+  it('サーバが「中身が違う」と言ったら、先に送った内容', () => {
+    expect(read(200, { replayed: true, contentDiffers: true }, 'B', [A, B])).toEqual({ differs: true, view: A.view });
+  });
+  it('サーバが「同じ中身の再送」と言ったら、控えに別の内容があっても今回の内容', () => {
+    expect(read(200, { replayed: true }, 'B', [A, B])).toEqual({ differs: false, view: B.view });
+  });
+  it('先に送った内容が2通りあって決められない時は、詳細を出さない', () => {
+    const C = { body: 'C', view: { name: 'c' }, tries: 1 };
+    expect(read(200, { replayed: true, contentDiffers: true }, 'C', [A, B, C])).toEqual({ differs: true, view: null });
+  });
+  it('古いサーバ（replayed なしの 200）：今回の中身を前にも送っていたら、詳細を出さない', () => {
+    expect(read(200, {}, 'B', [A, B])).toEqual({ differs: true, view: A.view }); // A→B＝成立したのは A
+    expect(read(200, {}, 'A', [{ ...A, tries: 2 }, B])).toEqual({ differs: true, view: null }); // A→B→A
+    expect(read(200, {}, 'B', [A, { ...B, tries: 2 }])).toEqual({ differs: true, view: null }); // A→B→B
+    // 今のサーバは「中身が違う」と言い切るので、今までどおり決められる
+    expect(read(200, { replayed: true, contentDiffers: true }, 'A', [{ ...A, tries: 2 }, B])).toEqual({ differs: true, view: B.view });
+  });
+  it('変更モードの 200 は再送ではない', () => {
+    expect(read(200, {}, 'B', [A, B], true)).toEqual({ differs: false, view: B.view });
+  });
+});
+
+// ─────────────────────────────────────────────
+// 2026-12-23（2回目）：公園の今・受付終了・部屋の選び方の案内
+// ─────────────────────────────────────────────
+
+describe('公園の今（jstNow）と締切は、端末の時間帯で変わらない', () => {
+  it('日付の境目と、0時からの分', () => {
+    expect(Availability.jstNow(new Date('2026-12-31T15:00:00Z'))).toEqual({ date: '2027-01-01', year: 2027, month: 0, minutes: 0 });
+    expect(Availability.jstNow(new Date('2026-12-31T14:59:00Z'))).toEqual({ date: '2026-12-31', year: 2026, month: 11, minutes: 1439 });
+  });
+
+  it('本物の Node を別の時間帯で動かしても、同じ答え', () => {
+    // process.env.TZ はテストの中で変えても効かないので、別プロセスで見る
+    const code = `
+      const a = require(${JSON.stringify(require.resolve('../../assets/js/availability.js'))});
+      const at = s => new Date(s);
+      console.log(JSON.stringify([
+        a.jstNow(at('2026-12-24T01:00:00+09:00')),
+        a.isSaunaLeadTimeClosed([15, 16], '2026-12-24', at('2026-12-24T11:00:00+09:00')),
+        a.isSaunaLeadTimeClosed([15, 16], '2026-12-24', at('2026-12-24T11:01:00+09:00')),
+      ]))`;
+    for (const TZ of ['America/New_York', 'Europe/London', 'Asia/Shanghai', 'Asia/Tokyo']) {
+      const out = execFileSync(process.execPath, ['-e', code], { env: { ...process.env, TZ }, encoding: 'utf8' });
+      expect([TZ, JSON.parse(out)]).toEqual([TZ, [{ date: '2026-12-24', year: 2026, month: 11, minutes: 60 }, false, true]]);
+    }
+  });
+});
+
+describe('当日の開始が過ぎたか（areStartsPassed）', () => {
+  it('時間が決まっているプランは1つでも、時間を選ぶプランは全部過ぎたら受けられない', () => {
+    const passed = (starts: any, minutes: number, pick: boolean) => Availability.areStartsPassed(starts, minutes, pick);
+    expect(passed([8, 9, 10, 11], 8 * 60 + 29, false)).toBe(false); // 8時の枠は 8:30 開始
+    expect(passed([8, 9, 10, 11], 8 * 60 + 30, false)).toBe(true);
+    expect(passed([10, 15], 10 * 60, true)).toBe(false);
+    expect(passed([10, 15], 15 * 60, true)).toBe(true);
+    expect(passed(['0830', '2100'], 20 * 60 + 59, true)).toBe(false);
+    expect(passed(['0830', '2100'], 21 * 60, true)).toBe(true);
+    for (const starts of [[], null, 'hourly']) expect(passed(starts, 1439, true)).toBe(false);
+  });
+});
+
+describe('枠が実際に始まる分（slotStartMinutes）', () => {
+  it('8時の枠だけ 8:30。ほかの時と、テニスの HHMM はそのまま', () => {
+    expect([0, 7, 8, '8', 9, 21].map(Availability.slotStartMinutes)).toEqual([0, 420, 510, 510, 540, 1260]);
+    expect(['0830', '0900', '2130'].map(Availability.slotStartMinutes)).toEqual([510, 540, 1290]);
+  });
+});
+
+describe('検索の定員（planCapacity / planCapacityText）', () => {
+  const caps: Record<string, number | null> = { a: 3, b: 3, big: 20, court_wall: null };
+  const capacityOf = (id: string) => caps[id];
+  const cap = (plan: any) => Availability.planCapacity(plan, capacityOf);
+  const text = (plan: any, guests: number) => Availability.planCapacityText(plan, capacityOf, guests);
+
+  it('全室パックは決まった定員・まとめて取れるプランは合計・それ以外は一番大きい部屋', () => {
+    expect(cap({ rooms: ['a', 'b'], maxCapacity: 52 })).toBe(52);
+    expect(cap({ rooms: ['a', 'b'], allowMultiSelect: true })).toBe(6);
+    expect(cap({ rooms: ['a', 'b'], planType: 'camp' })).toBe(6);
+    expect(cap({ rooms: ['a', 'b'] })).toBe(3); // 1室だけ選ぶプラン（6畳日帰り・ロッジ）
+    expect(cap({ rooms: ['court_wall'] })).toBe(0);
+  });
+  it('空いている部屋を渡すと、まとめて取れるプランはその部屋だけで足す', () => {
+    const free = (plan: any, rooms: string[]) => Availability.planCapacity(plan, capacityOf, rooms);
+    expect(free({ rooms: ['a', 'b'], allowMultiSelect: true }, ['b'])).toBe(3);
+    expect(free({ rooms: ['a', 'b'], planType: 'camp' }, [])).toBe(0);
+    expect(free({ rooms: ['a', 'b'], maxCapacity: 52 }, ['a', 'b'])).toBe(52);
+    expect(free({ rooms: ['a', 'b'] }, ['b'])).toBe(3);
+  });
+  it('まとめて取れるプランは、1室ぶんと必要な室数も書く', () => {
+    expect(text({ rooms: ['big'] }, 5)).toBe('定員20名');
+    expect(text({ rooms: ['a', 'b'], maxCapacity: 52 }, 40)).toBe('定員52名');
+    expect(text({ rooms: ['a', 'b'], allowMultiSelect: true }, 3)).toBe('定員 1室3名（全2室で6名）');
+    expect(text({ rooms: ['a', 'b'], planType: 'camp' }, 4)).toBe('定員 1区画3名（全2区画で6名）／4名なら2区画以上をお選びください');
+  });
+  it('室数が足りない時の案内（roomShortageText）', () => {
+    const short = (selected: number, guests: number) => Availability.roomShortageText('6畳', 3, selected, 4, guests);
+    expect([short(1, 3), short(2, 6), short(4, 12)]).toEqual(['', '', '']);
+    expect(short(1, 4)).toBe('6畳は1室3名までです（合計4名）。あと1室を、上の「部屋を選択」で追加してください。');
+    expect(short(1, 12)).toContain('あと3室を');
+    expect(short(4, 13)).toBe('6畳は全4室で12名までです（合計13名）。人数を減らすか、ほかの宿泊プランをお選びください。');
+  });
+});
+
+describe('部屋カードを押した時の動き（roomCardAction）', () => {
+  const action = (multi: boolean, free: boolean, selected: boolean) => Availability.roomCardAction(multi, free, selected);
+  it('複数選択：空きは足す/外す。埋まっている部屋は、選択中の時だけ外せる', () => {
+    expect(action(true, true, false)).toBe('toggleRoomMulti');
+    expect(action(true, true, true)).toBe('toggleRoomMulti');
+    expect(action(true, false, true)).toBe('toggleRoomMulti');
+    expect(action(true, false, false)).toBe('');
+  });
+  it('1室だけ選ぶ：空いている別の部屋へだけ移れる', () => {
+    expect(action(false, true, false)).toBe('changeRoom');
+    expect(action(false, false, false)).toBe('');
+    expect(action(false, false, true)).toBe('');
+  });
+});
+
+describe('泊数の案内（nightsNotice）', () => {
+  const notice = (o: any) => Availability.nightsNotice({ lowered: false, who: '', others: [], ...o });
+  it('0泊・1泊・複数泊・上限いっぱい', () => {
+    expect(notice({ free: 0 })).toBe('この日は空きがありません。別の日をお選びください。');
+    expect(notice({ free: 0, who: 'お選びの部屋', others: ['3号室'] })).toBe('お選びの部屋は、この日は空きがありません。3号室なら空いています。');
+    expect(notice({ free: 1 })).toBe('この日程は最大 1泊まで予約可能です');
+    expect(notice({ free: 3, who: 'お選びの2室', others: ['5号室', '6号室'], lowered: true }))
+      .toBe('泊数を 3泊に変更しました。お選びの2室は最大 3泊まで予約可能です。5号室・6号室なら続けて泊まれます');
+    expect(notice({ free: 14 })).toBe('');
+  });
+});
+

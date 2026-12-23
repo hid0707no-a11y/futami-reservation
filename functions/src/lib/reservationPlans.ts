@@ -66,7 +66,7 @@ export const RESERVATION_PLAN_RULES: Readonly<Record<string, PlanRule>> = {
 
   // ★区画上限は 8（＝全区画。2026-08-25 運営要望③で 3 から解放）。
   //   泊数は maxNights:3 のままだが、1区画1泊が23slotなので 8区画×3泊=552slot となり
-  //   validation.ts の slots 上限(499)と Firestore トランザクションの 500 writes を超える。
+  //   validation.ts の slots 上限(498)と Firestore トランザクションの 500 writes を超える。
   //   実運用の上限は「8区画なら2泊 / 7区画なら3泊」（運営合意済み）で、
   //   公開画面は index.html の getMaxNights() が transactionCap から自動で泊数を下げる。
   camp_stay: rule('overnight', CAMP_ROOMS, CAMP_HOURS, 8, { maxNights: 3 }),
@@ -128,13 +128,14 @@ function addDaysUtc(dateStr: string, days: number): string {
 //   - 中日は 0〜9 と 16〜23 の両方 → 日中も滞在＝日帰り利用は不可
 // サウナの alternateSaunaKeys（どれか1つでも在れば競合＝OR）と違い、
 // こちらは **全部揃って初めて競合**（AND）なので、グループの配列として返す。
+// ★両方埋まっていても、朝と夕で持ち主が違えば「入れ替わり日」＝日中は空いている（2026-12-23）。
+//   発つ客と来る客が別の予約なので、日帰りは受けられる。
 const LODGE_STAY_MORNING_HOUR = 9;   // 宿泊の最終時間帯（チェックアウト 9:00）
 const LODGE_STAY_EVENING_HOUR = 16;  // 宿泊の開始時間帯（チェックイン 16:00）
-const LODGE_DAY_FIRST_HOUR = 10;     // lodge_day の先頭時間帯
 
 /**
- * ロッジの二重予約を検出するための「全部揃ったら競合」グループを返す。
- * 戻り値の各配列は、**その全キーが slots に実在したときだけ**競合とみなす。
+ * ロッジの二重予約を検出するための「全部揃ったら競合」グループを返す（グループどうしは OR）。
+ * 判定は lodgeConflictKeys に持ち主の Map を渡して行う。
  * ロッジ以外のプランでは空配列（＝追加チェック無し）。
  */
 export function lodgeConflictGroups(
@@ -155,15 +156,48 @@ export function lodgeConflictGroups(
   }
 
   if (planId === 'lodge_stay') {
-    // 宿泊：自分の中日（開始の翌日〜チェックアウト前日）に既存の日帰りがあれば不可
+    // 宿泊：自分の中日（開始の翌日〜チェックアウト前日）に既存の日帰りがあれば不可。
+    // ★日帰りは1時間から選べるので、先頭の10時だけでなく全部の時間を見る（2026-12-23・13〜15時だけの日帰りと二重に取れた）。
+    const dayHours = RESERVATION_PLAN_RULES.lodge_day.hours || [];
     const groups: string[][] = [];
     for (let d = addDaysUtc(startDate, 1); d < endDate; d = addDaysUtc(d, 1)) {
-      for (const r of rooms) groups.push([`${r}|${d}|${LODGE_DAY_FIRST_HOUR}`]);
+      for (const r of rooms) {
+        for (const hour of dayHours) groups.push([`${r}|${d}|${hour}`]);
+      }
     }
     return groups;
   }
 
   return [];
+}
+
+/**
+ * lodgeConflictGroups のうち、実際に競合しているグループのキーを返す（競合なしは空配列）。
+ * @param owners 枠キー → 予約ID。存在する枠だけを入れる（空き・自分の枠は入れない）。
+ */
+export function lodgeConflictKeys(
+  groups: readonly (readonly string[])[],
+  owners: ReadonlyMap<string, string>,
+): string[] {
+  return groups
+    .filter(group => group.length > 0
+      && group.every(key => owners.has(key) && owners.get(key) === owners.get(group[0])))
+    .flat();
+}
+
+/**
+ * ロッジ連泊の中日の一覧（例 'lodge_a|2027-01-09'）。同じ部屋・同じ日の朝9時と夕16時が
+ * 同じ予約の枠になっている日。★予約IDは返さない（公開の空き状況 API がそのまま載せるため）。
+ */
+export function lodgeMidDaysFromOwners(owners: Map<string, string>): string[] {
+  const days: string[] = [];
+  for (const key of owners.keys()) {
+    const [roomId, date, hour] = key.split('|');
+    if (hour !== String(LODGE_STAY_MORNING_HOUR) || !date) continue;
+    const groups = lodgeConflictGroups('lodge_day', [roomId], date, date);
+    if (lodgeConflictKeys(groups, owners).length > 0) days.push(`${roomId}|${date}`);
+  }
+  return days.sort();
 }
 
 function isRealIsoDate(value: unknown): value is string {

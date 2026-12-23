@@ -40,6 +40,11 @@ export function isRealIsoDate(value: unknown): value is string {
   return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === value;
 }
 
+/** JST の今日（YYYY-MM-DD）。サーバは UTC で動くので端末・実行環境の時刻帯に頼らない。 */
+export function jstToday(nowMs: number = Date.now()): string {
+  return new Date(nowMs + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
 /** 壊れた startDate/endDate で日付展開が暴走しないための上限（damage control）。 */
 const MAX_SERVICE_DATE_SPAN_DAYS = 400;
 
@@ -119,6 +124,9 @@ export function parseFacilityClosedEntry(value: unknown): FacilityClosedEntry | 
 export function isValidFacilityClosedEntry(value: unknown): value is string {
   return parseFacilityClosedEntry(value) !== null;
 }
+
+/** forceOpen / forceClosed の最大件数。 */
+export const FORCE_DATES_MAX = 365;
 
 /** facilityClosed の最大件数（1施設×1年×24時間でも足りる余裕を見た上限）。 */
 export const FACILITY_CLOSED_MAX = 2000;
@@ -264,6 +272,14 @@ export function businessCalendarFromData(data: any): BusinessCalendar {
       ? (data.facilityClosed as unknown[]).filter(isValidFacilityClosedEntry)
       : [],
   };
+}
+
+/**
+ * 営業カレンダーの版（保存のたびに +1）。版を持たない古い doc・壊れた値は 0。
+ * 開きっぱなしの別端末が古い控えを丸ごと送り、間に入った停止を黙って消すのを見つけるために使う。
+ */
+export function calendarVersionFromData(data: any): number {
+  return Number.isInteger(data?.version) && data.version >= 0 ? data.version : 0;
 }
 
 /**

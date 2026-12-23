@@ -113,13 +113,34 @@ describe('requireStaffAuth（認可境界・backlog #1）', () => {
     expect(res.statusCode).toBe(401);
   });
 
-  it('⑦ レート制限超過時は即 false（429 は rateLimit 側が送信・トークン検証に到達しない）', async () => {
+  it('⑦ 締め出し中（失敗が続いた IP）は、無効なトークン・トークン無しを 429 で止め、失敗に数え足さない', async () => {
+    mockedCheckRL.mockReturnValue(false);   // 429 は rateLimit 側が送信
+    mockVerifyIdToken.mockRejectedValue(new Error('invalid token'));
+    for (const headers of [{ authorization: 'Bearer badtok' }, {}]) {
+      const res = makeRes();
+      expect(await requireStaffAuth({ headers }, res)).toBe(false);
+      expect(res.status).not.toHaveBeenCalled();
+    }
+    expect(mockedRecordFail).not.toHaveBeenCalled();
+  });
+
+  it('⑦-2 ★締め出し中でも、正しい職員のトークンは通る（公園の IP を騙った失敗で職員を止めさせない）', async () => {
     mockedCheckRL.mockReturnValue(false);
+    mockVerifyIdToken.mockResolvedValue({ uid: 'u7', staff: true });
     const req: any = { headers: { authorization: 'Bearer tok' } };
     const res = makeRes();
-    const ok = await requireStaffAuth(req, res);
-    expect(ok).toBe(false);
-    expect(mockVerifyIdToken).not.toHaveBeenCalled();
+    expect(await requireStaffAuth(req, res)).toBe(true);
+    expect(req.auth.uid).toBe('u7');
+    expect(res.status).not.toHaveBeenCalled();
+  });
+
+  it('⑦-3 締め出し中は、職員でない有効なトークンも 429 のまま', async () => {
+    mockedCheckRL.mockReturnValue(false);
+    mockVerifyIdToken.mockResolvedValue({ uid: 'u9', staff: false, email: 'a@b.com', email_verified: true });
+    const res = makeRes();
+    expect(await requireStaffAuth({ headers: { authorization: 'Bearer tok' } }, res)).toBe(false);
+    expect(res.status).not.toHaveBeenCalled();
+    expect(mockedRecordFail).not.toHaveBeenCalled();
   });
 
   it('⑧ allowlist 空（未設定）かつ claim 無しは 403（既定で誰も通さない）', async () => {

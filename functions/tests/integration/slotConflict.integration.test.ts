@@ -9,6 +9,7 @@ process.env.GCLOUD_PROJECT = 'futami-yoyaku-492607';
 process.env.GOOGLE_CLOUD_PROJECT = 'futami-yoyaku-492607';
 
 import * as admin from 'firebase-admin';
+import { clearFirestore } from './helpers/clearFirestore';
 
 if (!admin.apps.length) {
   admin.initializeApp({ projectId: 'futami-yoyaku-492607' });
@@ -58,12 +59,7 @@ async function reserveSlotsWithConflictCheck(slotKeys: string[]): Promise<{ ok: 
 }
 
 describe('slot conflict detection integration (emulator)', () => {
-  beforeEach(async () => {
-    await fetch(
-      'http://127.0.0.1:8080/emulator/v1/projects/futami-yoyaku-492607/databases/(default)/documents',
-      { method: 'DELETE' }
-    ).catch(() => { /* noop */ });
-  });
+  beforeEach(() => clearFirestore(db));
 
   it('競合なしの予約は正常に成立し、slots / reservations 両方が書き込まれる', async () => {
     const slots = ['room_27|2026-06-01|10', 'room_27|2026-06-01|11'];

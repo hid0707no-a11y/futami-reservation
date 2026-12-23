@@ -138,13 +138,38 @@ export interface MailData {
   timeText?: string;
 }
 
+/**
+ * 備考をメール本文に差し込む形へ整える（保存する値は変えない）。
+ * 備考だけは改行できるので、罫線と見出しで「公園からの案内」に見せかけた文を、公式アドレスから
+ * 任意の宛先へ送らせることができた。2行目以降を字下げし、行頭の罫線と空行を落とす。
+ * 1行の備考はそのまま返す。
+ */
+export function noteForMail(note: string | null | undefined): string {
+  if (!note) return '';
+  const lines = note.split(/\r\n|[\r\n\v\f\u0085\u2028\u2029]/);
+  if (lines.length === 1) return note;
+  return lines
+    .map(line => line.replace(/^[\s　]*[━─═―＿_=＝\-－]{2,}[\s　]*/, '').trimEnd())
+    .filter(line => line.trim().length > 0)
+    .join('\n　');
+}
+
+/** 送信失敗のログ。例外の中身には宛先が入ることがあるので、番号とコードだけを出す（PII 最小化）。 */
+function logSendFailure(kind: string, reservationId: string, e: any): void {
+  console.error(`Failed to send ${kind}:`, reservationId, e?.code || '', e?.responseCode || '');
+}
+
+/** 確認メールの結果。送らなかった（メールアドレス無し・SMTP 未設定）は skipped、失敗は例外。 */
+export type MailSendResult = 'sent' | 'skipped';
+
 /** 予約確認メール（顧客向け）。送信失敗時は呼出側で .catch して logMailFailure へ。 */
-export async function sendConfirmationEmail(data: MailData): Promise<void> {
+export async function sendConfirmationEmail(data: MailData): Promise<MailSendResult> {
   if (!transporter) {
     if (data.customerEmail) logSmtpNotConfigured('confirmation', data.reservationId);
-    return;
+    return 'skipped';
   }
-  if (!data.customerEmail) return;
+  if (!data.customerEmail) return 'skipped';
+  const note = noteForMail(data.note);
   try {
     const subject = `【ふたみふれあい公園】ご予約を受け付けました（${data.startDate}）`;
     const body = `${data.customerName} 様
@@ -157,7 +182,7 @@ export async function sendConfirmationEmail(data: MailData): Promise<void> {
 お名前：${data.customerName}${data.customerKana ? '（' + data.customerKana + '）' : ''}
 プラン：${data.planName}
 施設：${data.roomName}
-日程：${data.startDate}${data.startDate !== data.endDate ? ' ～ ' + data.endDate : ''}${data.timeText ? '\n時間：' + data.timeText : ''}${data.partyText ? '\n' + data.partyText : ''}${data.customerAddress ? '\nご住所：' + data.customerAddress : ''}${data.saunaVisitText ? '\n利用回数：' + data.saunaVisitText : ''}${data.saunaOptionsText ? '\nオプション：' + data.saunaOptionsText : ''}${data.note ? '\n備考：' + data.note : ''}
+日程：${data.startDate}${data.startDate !== data.endDate ? ' ～ ' + data.endDate : ''}${data.timeText ? '\n時間：' + data.timeText : ''}${data.partyText ? '\n' + data.partyText : ''}${data.customerAddress ? '\nご住所：' + data.customerAddress : ''}${data.saunaVisitText ? '\n利用回数：' + data.saunaVisitText : ''}${data.saunaOptionsText ? '\nオプション：' + data.saunaOptionsText : ''}${note ? '\n備考：' + note : ''}
 ━━━━━━━━━━━━━━━━━━
 
 ${cancelGuideText(isSaunaReservation(data))}
@@ -173,9 +198,10 @@ TEL: ${PARK_TEL}
       subject,
       text: body,
     });
-    console.log('Confirmation email sent to', data.customerEmail);
+    console.log('Confirmation email sent for', data.reservationId);
+    return 'sent';
   } catch (e) {
-    console.error('Failed to send confirmation email:', e);
+    logSendFailure('confirmation email', data.reservationId, e);
     throw e;
   }
 }
@@ -186,6 +212,7 @@ export async function sendStaffNotification(data: MailData, type: 'new' | 'cance
     logSmtpNotConfigured(`staff_${type}`, data.reservationId);
     return;
   }
+  const note = noteForMail(data.note);
   try {
     // 2026-08-01: サウナ予約だけ運営の担当者を宛先に追加する（要望①）。
     const recipients = resolveStaffRecipients(data);
@@ -200,7 +227,7 @@ export async function sendStaffNotification(data: MailData, type: 'new' | 'cance
 ご住所：${data.customerAddress || 'なし'}
 プラン：${data.planName}
 施設：${data.roomName}
-日程：${data.startDate}${data.startDate !== data.endDate ? ' ～ ' + data.endDate : ''}${data.timeText ? '\n時間：' + data.timeText : ''}${data.partyText ? '\n' + data.partyText : ''}${data.saunaVisitText ? '\n利用回数：' + data.saunaVisitText : ''}${data.saunaOptionsText ? '\nオプション：' + data.saunaOptionsText : ''}${data.note ? '\n備考：' + data.note : ''}
+日程：${data.startDate}${data.startDate !== data.endDate ? ' ～ ' + data.endDate : ''}${data.timeText ? '\n時間：' + data.timeText : ''}${data.partyText ? '\n' + data.partyText : ''}${data.saunaVisitText ? '\n利用回数：' + data.saunaVisitText : ''}${data.saunaOptionsText ? '\nオプション：' + data.saunaOptionsText : ''}${note ? '\n備考：' + note : ''}
 `;
     await transporter.sendMail({
       from: `"ふたみ予約システム" <${SMTP_USER}>`,
@@ -210,7 +237,7 @@ export async function sendStaffNotification(data: MailData, type: 'new' | 'cance
     });
     console.log('Staff notification sent for', data.reservationId, `(${recipients.length} recipients)`);
   } catch (e) {
-    console.error('Failed to send staff notification:', e);
+    logSendFailure('staff notification', data.reservationId, e);
     throw e;
   }
 }
@@ -250,9 +277,9 @@ MAIL: ${PARK_EMAIL}
       subject,
       text: body,
     });
-    console.log('Cancellation email sent to', data.customerEmail);
+    console.log('Cancellation email sent for', data.reservationId);
   } catch (e) {
-    console.error('Failed to send cancellation email:', e);
+    logSendFailure('cancellation email', data.reservationId, e);
     throw e;
   }
 }

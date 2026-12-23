@@ -9,7 +9,7 @@
 //  - { ok: false, error: 'xxx', detail?: 'yyy' } バリデーション失敗
 
 import { isSaunaReservation } from './notifyRecipients';
-import { MAX_SLOTS_PER_RESERVATION } from '../constants';
+import { MAX_SLOTS_PER_RESERVATION, RESERVATION_STATUS } from '../constants';
 import { isSaunaVisit } from './saunaVisit';
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -94,7 +94,7 @@ export function validateReservationBody(body: any, opts: ValidationOptions): Val
   }
 
   // slots：構造（roomId|date|time）と roomIds との突合・重複検査（#3）
-  // Firestore transaction は予約doc 1件も同時に書くため、slot は MAX_SLOTS_PER_RESERVATION(499) まで。
+  // Firestore transaction は予約doc と冪等キーも同時に書くため、slot は MAX_SLOTS_PER_RESERVATION(498) まで。
   if (!Array.isArray(slots) || slots.length === 0 || slots.length > MAX_SLOTS_PER_RESERVATION) {
     return { ok: false, error: 'invalid_slots' };
   }
@@ -161,8 +161,9 @@ export function validateReservationBody(body: any, opts: ValidationOptions): Val
   }
 
   // customer
-  if (!customer?.name || typeof customer.name !== 'string' || customer.name.length > 50
-      || HEADER_CONTROL_RE.test(customer.name)) {
+  // ★改行は1行の入力欄すべてで弾く＝メール本文に「お支払いのお願い」等の偽の案内を差し込めるため。
+  if (!customer?.name || typeof customer.name !== 'string' || customer.name.trim().length === 0
+      || customer.name.length > 50 || HEADER_CONTROL_RE.test(customer.name)) {
     return { ok: false, error: 'invalid_customer_name' };
   }
   // フリガナ（2026-08-25 要望⑩）。任意フィールド＝電話受付の職員入力や、
@@ -173,19 +174,23 @@ export function validateReservationBody(body: any, opts: ValidationOptions): Val
           || HEADER_CONTROL_RE.test(customer.kana))) {
     return { ok: false, error: 'invalid_customer_kana' };
   }
-  if (!customer?.phone || typeof customer.phone !== 'string' || customer.phone.length > 20) {
+  if (!customer?.phone || typeof customer.phone !== 'string' || customer.phone.trim().length === 0
+      || customer.phone.length > 20 || HEADER_CONTROL_RE.test(customer.phone)) {
     return { ok: false, error: 'invalid_customer_phone' };
   }
   if (customer.email && (typeof customer.email !== 'string' || customer.email.length > 100 || !EMAIL_RE.test(customer.email))) {
     return { ok: false, error: 'invalid_customer_email' };
   }
-  if (customer.zip && (typeof customer.zip !== 'string' || customer.zip.length > 10)) {
+  if (customer.zip && (typeof customer.zip !== 'string' || customer.zip.length > 10
+      || HEADER_CONTROL_RE.test(customer.zip))) {
     return { ok: false, error: 'invalid_customer_zip' };
   }
-  if (customer.address1 && (typeof customer.address1 !== 'string' || customer.address1.length > 100)) {
+  if (customer.address1 && (typeof customer.address1 !== 'string' || customer.address1.length > 100
+      || HEADER_CONTROL_RE.test(customer.address1))) {
     return { ok: false, error: 'invalid_customer_address1' };
   }
-  if (customer.address2 && (typeof customer.address2 !== 'string' || customer.address2.length > 100)) {
+  if (customer.address2 && (typeof customer.address2 !== 'string' || customer.address2.length > 100
+      || HEADER_CONTROL_RE.test(customer.address2))) {
     return { ok: false, error: 'invalid_customer_address2' };
   }
 
@@ -243,9 +248,31 @@ export function validateReservationBody(body: any, opts: ValidationOptions): Val
     if (est != null && (typeof est !== 'number' || !Number.isFinite(est))) {
       return { ok: false, error: 'invalid_sport_guest_estimate' };
     }
+    // みどりの広場の学生区分（任意）。無い時は pricingServer が従来どおり合計から見分ける。
+    if (pricing.isStudent != null && typeof pricing.isStudent !== 'boolean') {
+      return { ok: false, error: 'invalid_is_student' };
+    }
   }
 
   return { ok: true };
+}
+
+/** 予約に保存してよいお客様情報の項目（新規・入れ替え・修正で共通）。 */
+const CUSTOMER_TEXT_KEYS = ['name', 'kana', 'phone', 'email', 'zip', 'address1', 'address2'] as const;
+
+/**
+ * 検証を通った customer から、保存してよい項目だけを詰め替える（★4）。
+ * 丸ごと保存すると、認証なしで1件に約1MBの余分な項目を付けられ、職員の一覧が開けなくなる。
+ * ★知らない項目は捨てるだけで 400 にしない。isMember は false も残す
+ *   （staff_book.html が「真偽値かどうか」で市民／市外の引き継ぎを決めている）。
+ */
+export function sanitizeCustomer(customer: any): Record<string, string | boolean> {
+  const clean: Record<string, string | boolean> = {};
+  for (const key of CUSTOMER_TEXT_KEYS) {
+    if (typeof customer?.[key] === 'string') clean[key] = customer[key];
+  }
+  if (typeof customer?.isMember === 'boolean') clean.isMember = customer.isMember;
+  return clean;
 }
 
 export interface UpdateValidationResult {
@@ -258,14 +285,15 @@ export interface UpdateValidationResult {
 /**
  * updateReservation の部分更新フィールドを検証する（#2/#5）。
  * status の「スロット整合を壊す遷移」（→cancelled / cancelled からの復活）は呼出側の
- * トランザクション内で別途拒否する。ここでは型・長さのみ検査し、検証を通ったフィールド
+ * トランザクション内で別途拒否する。ここでは値の種類・型・長さだけを検査し、検証を通ったフィールド
  * だけを updates に格納して返す（未指定フィールドは含めない＝部分更新）。
  * customer/payment は呼出側で既存値とマージする前提でオブジェクト妥当性のみ見る。
  */
 export function validateUpdateFields(body: any): UpdateValidationResult {
   const updates: Record<string, any> = {};
   if (body?.status !== undefined) {
-    if (typeof body.status !== 'string' || body.status.length === 0 || body.status.length > 30) {
+    // 決まった値だけ通す＝「confirmed 」等を保存すると、枠は埋まったまま一覧や休館の事前確認から消える。
+    if (!(Object.values(RESERVATION_STATUS) as unknown[]).includes(body.status)) {
       return { ok: false, error: 'invalid_status' };
     }
     updates.status = body.status;
@@ -286,17 +314,17 @@ export function validateUpdateFields(body: any): UpdateValidationResult {
     // フリガナ（2026-08-25 要望⑩）。新規予約側と同じ規則＝任意・50文字以内・改行不可。
     if (c.kana !== undefined && c.kana !== null && c.kana !== ''
         && (typeof c.kana !== 'string' || c.kana.length > 50 || HEADER_CONTROL_RE.test(c.kana))) return { ok: false, error: 'invalid_customer_kana' };
-    if (c.phone !== undefined && (typeof c.phone !== 'string' || c.phone.trim().length === 0 || c.phone.length > 20)) return { ok: false, error: 'invalid_customer_phone' };
+    if (c.phone !== undefined && (typeof c.phone !== 'string' || c.phone.trim().length === 0 || c.phone.length > 20 || HEADER_CONTROL_RE.test(c.phone))) return { ok: false, error: 'invalid_customer_phone' };
     if (c.email !== undefined && c.email !== '' && (typeof c.email !== 'string' || c.email.length > 100 || !EMAIL_RE.test(c.email))) return { ok: false, error: 'invalid_customer_email' };
-    if (c.zip !== undefined && (typeof c.zip !== 'string' || c.zip.length > 10)) return { ok: false, error: 'invalid_customer_zip' };
-    if (c.address1 !== undefined && (typeof c.address1 !== 'string' || c.address1.length > 100)) return { ok: false, error: 'invalid_customer_address1' };
-    if (c.address2 !== undefined && (typeof c.address2 !== 'string' || c.address2.length > 100)) return { ok: false, error: 'invalid_customer_address2' };
+    if (c.zip !== undefined && (typeof c.zip !== 'string' || c.zip.length > 10 || HEADER_CONTROL_RE.test(c.zip))) return { ok: false, error: 'invalid_customer_zip' };
+    if (c.address1 !== undefined && (typeof c.address1 !== 'string' || c.address1.length > 100 || HEADER_CONTROL_RE.test(c.address1))) return { ok: false, error: 'invalid_customer_address1' };
+    if (c.address2 !== undefined && (typeof c.address2 !== 'string' || c.address2.length > 100 || HEADER_CONTROL_RE.test(c.address2))) return { ok: false, error: 'invalid_customer_address2' };
     if (c.isMember !== undefined && typeof c.isMember !== 'boolean') return { ok: false, error: 'invalid_customer_isMember' };
     // ★★4「allowedFields をそのまま透過させるパターン禁止」＝検証したキーだけを詰め替える。
     //   従来は c をそのまま updates.customer に入れていたため、検証していない任意のキーが
     //   customer マップへ保存できた（updateReservation は staff 認証必須なので実害は限定的だが、
     //   2026-08-25 要望⑧で職員画面から日常的に叩く経路になるので塞ぐ）。
-    const allowedCustomerKeys = ['name', 'kana', 'phone', 'email', 'zip', 'address1', 'address2', 'isMember'] as const;
+    const allowedCustomerKeys = [...CUSTOMER_TEXT_KEYS, 'isMember'] as const;
     const cleanCustomer: Record<string, any> = {};
     for (const key of allowedCustomerKeys) {
       if (c[key] !== undefined) cleanCustomer[key] = c[key];

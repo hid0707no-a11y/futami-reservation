@@ -9,10 +9,14 @@ import { BusinessCalendar } from '../lib/businessDays';
 import { RESERVATION_STATUS } from '../constants';
 import {
   AffectedReservation,
+  CalendarChange,
   DRY_RUN_AFFECTED_LIMIT,
   DRY_RUN_SCAN_LIMIT,
   judgedDateRange,
+  mergeDateRanges,
+  newlyClosedDateRange,
   reservationHitsClosedSettings,
+  reservationHitsNewlyClosedDay,
   scanRangeForJudgedDates,
   toAffectedReservation,
   toReservationLike,
@@ -28,8 +32,9 @@ export interface AffectedReservationsResult {
 /**
  * これから保存しようとしている設定と矛盾する confirmed 予約を洗い出す。
  *
- * 引数はどちらも「**今回追加されるぶんだけ**」を渡すこと（現行 config との差分）。
+ * added〜 はどちらも「**今回追加されるぶんだけ**」を渡すこと（現行 config との差分）。
  * 送信された全件を渡すと、過去に承知で残した停止のせいで毎回同じ警告が出て形骸化する。
+ * change は定休曜日の追加・特別営業日の削除で新しく休みになる日を拾うための変更前後のカレンダー。
  *
  * ── 走査範囲 ──
  * reservations を全件走査すると「追加」1クリックごとにコレクション全量を読むことになり、
@@ -40,14 +45,17 @@ export interface AffectedReservationsResult {
  *     RESERVATION_LOOKBACK_DAYS ぶん手前まで遡って読む。
  *   ・startDate を持たない壊れたドキュメントは範囲クエリの対象外になる（Firestore の仕様）。
  *     createReservation は必ず startDate を書くので本番データでは発生しない。
+ *   ・定休曜日の追加は終わりの日が無いので、上限なしで読む。
  *   ・読み取り件数には DRY_RUN_SCAN_LIMIT の安全上限を掛け、当たったら truncated を返す。
  */
 export async function findAffectedReservations(
   db: admin.firestore.Firestore,
   addedForceClosed: string[],
   addedFacilityClosed: string[],
+  change: CalendarChange,
 ): Promise<AffectedReservationsResult> {
-  const range = judgedDateRange(addedForceClosed, addedFacilityClosed);
+  const range = mergeDateRanges(
+    judgedDateRange(addedForceClosed, addedFacilityClosed), newlyClosedDateRange(change));
   if (!range) return { affected: [], count: 0, truncated: false };
 
   const closedDaySet = new Set(addedForceClosed);
@@ -57,11 +65,9 @@ export async function findAffectedReservations(
   };
 
   const { from, to } = scanRangeForJudgedDates(range);
-  const snap = await db.collection('reservations')
-    .where('startDate', '>=', from)
-    .where('startDate', '<=', to)
-    .limit(DRY_RUN_SCAN_LIMIT)
-    .get();
+  let query: admin.firestore.Query = db.collection('reservations').where('startDate', '>=', from);
+  if (to !== null) query = query.where('startDate', '<=', to);
+  const snap = await query.limit(DRY_RUN_SCAN_LIMIT).get();
   const truncated = snap.size >= DRY_RUN_SCAN_LIMIT;
 
   const affected: AffectedReservation[] = [];
@@ -69,7 +75,8 @@ export async function findAffectedReservations(
   for (const doc of snap.docs) {
     const reservation = toReservationLike(doc.id, doc.data());
     if (reservation.status !== RESERVATION_STATUS.CONFIRMED) continue;
-    if (!reservationHitsClosedSettings(reservation, closedDaySet, probeCal)) continue;
+    if (!reservationHitsClosedSettings(reservation, closedDaySet, probeCal)
+        && !reservationHitsNewlyClosedDay(reservation, change)) continue;
     count++;
     if (affected.length < DRY_RUN_AFFECTED_LIMIT) affected.push(toAffectedReservation(reservation));
   }

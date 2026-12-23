@@ -72,9 +72,10 @@ schema_migrations/{migration_id}
 | 002 | `scripts/migrate_camp_to_individual_sites_20260428.js` | 2026-04-28 | キャンプ shared_slots → camp_1〜8 個別管理 |
 | 003 | `scripts/clear_legacy_camp_shared_slots_20260428.js` | 2026-04-28 | 旧 shared_slots/camp|... ドキュメント削除 |
 
-これら3本は **historical reference**（再実行不要・冪等skip設計）として `scripts/` に残す。次の migration（004〜）から `functions/migrations/` 配下に新規作成する。
+これら3本は **historical reference** として `scripts/` に残す。**再実行禁止**：001・002 は今のキャンプ予約（区画ごとの在庫）を知らないので、もう一度動かすと予約の区画と在庫が食い違う（002 は 2026-04-28 より後の予約まで①から詰め直す）。2026-12-23 に、この2本は先頭で必ず止まるようにした。次の migration（004〜）から `functions/migrations/` 配下に新規作成する。
 
 ## ★絶対ルール
 - ALTER 相当の変更（フィールド追加・型変更・コレクション削除）を `index.ts` 起動時にこっそり混ぜるのは**禁止**
 - すべて `migrations/` 経由で履歴に残す
 - 過去 migration の編集は禁止（適用済のため。修正したいなら新 migration を切る）
+  - 例外：実行済みのスクリプトを「先頭で止める」1行を足すのはよい（中身は変えない）

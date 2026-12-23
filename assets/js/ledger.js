@@ -47,8 +47,8 @@
   //
   // 正本は functions/src/lib/reservationPlans.ts の RESERVATION_PLAN_RULES。
   // 向こうで kind:'overnight' のものが STAY、それ以外が DAY。プランを増やしたら
-  // こちらにも足すこと（★足し忘れても数字表示にフォールバックするだけで、
-  //   セルが空になったり誤った IN/OUT が出ることはない＝安全側に倒してある）。
+  // こちらにも足すこと（★足し忘れたプランは「予」と出る＝マスが空になったり、
+  //   誤った IN/OUT が出ることはない）。
 
   var STAY_PLAN_IDS = [
     'stay_6', 'stay_27', 'stay_exp', 'stay_all', // ふれあいの館
@@ -81,6 +81,16 @@
   }
   function isDayPlan(planId) {
     return typeof planId === 'string' && DAY_SET[planId] === true;
+  }
+
+  /**
+   * 予約一覧の札の種類。roomCategory はその部屋の分類（staff2.html の ROOMS の category）。
+   * ★ふれあいの館とロッジは宿泊と日帰りの両方が入るので、部屋だけ見ると日帰りまで「宿泊」になる。
+   *   サウナ・みどりの広場は isDayPlan も true だが、分類は部屋のまま（日帰りの札にしない）。
+   */
+  function reservationCategory(planId, roomCategory) {
+    var mixed = roomCategory === 'stay' || roomCategory === 'outdoor';
+    return mixed && isDayPlan(planId) ? 'day' : roomCategory;
   }
 
   // ─────────────────────────────────────────
@@ -179,7 +189,10 @@
   // 件数は2件以上のときだけ添える（キャンプ場は8区画を1行に集約しているため
   // 「IN3」「out2」が出る。1部屋1行の部屋では常に1件なので数字は出ない）。
   //
-  // 最大3行。物理的にそれ以上は起きない：
+  // other（分類できない昔のプラン）は「予」。文字を出さないと、氏名を非表示にした時に
+  // 色だけの空のマスになり、何の印か読めない（2026-12-23）。
+  //
+  // other を除いて最大3行。物理的にそれ以上は起きない：
   //   部屋   … 宿泊の中日は 0-9時と16-23時を占有するので日帰りと併存できない → 最大2行
   //   ロッジ … 日帰りが10-15時なので out(0-9) + 日(10-15) + IN(16-) の3行が最大
   //   キャンプ… 日帰りプランが無いので out + 泊 + IN の3行が最大
@@ -193,6 +206,7 @@
     push('day', '日', marks.day);
     push('mid', '泊', marks.mid);
     push('in', 'IN', marks.in);
+    push('other', '予', marks.other);
     return lines;
   }
 
@@ -353,12 +367,13 @@
     markLineTight: 8.2,  // 3行以上の時
     nameLine: 8.7,       // 名前の1行
     nameLinePrefixed: 9.7, // 枠の印（A〜D）付きの名前の1行
+    stopLine: 9.5,       // 「停」の1行（停止のある日に予約が入っているマス）
     cellPad: 3,          // マスの上下の余白＋罫線
     minZoom: 0.6,
   };
 
   /**
-   * 行1つの印刷時の高さ（px）。cells = [{ marks: 2, names: 1, prefixed: false }, ...]
+   * 行1つの印刷時の高さ（px）。cells = [{ marks: 2, names: 1, prefixed: false, stop: false }, ...]
    * その行のマスのうち、いちばん背の高いマスで決まる。
    */
   function ledgerPrintRowHeight(cells) {
@@ -372,7 +387,8 @@
       if (!marks && !names) continue;
       var h = L.cellPad
         + marks * (marks >= 3 ? L.markLineTight : L.markLine)
-        + names * (c.prefixed ? L.nameLinePrefixed : L.nameLine);
+        + names * (c.prefixed ? L.nameLinePrefixed : L.nameLine)
+        + (c.stop ? L.stopLine : 0);
       if (h > max) max = h;
     }
     return max;
@@ -409,6 +425,7 @@
     DAY_PLAN_IDS: DAY_PLAN_IDS,
     isStayPlan: isStayPlan,
     isDayPlan: isDayPlan,
+    reservationCategory: reservationCategory,
     reservationRoleOnDate: reservationRoleOnDate,
     ledgerCellMarks: ledgerCellMarks,
     ledgerCellLines: ledgerCellLines,
