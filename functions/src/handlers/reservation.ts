@@ -49,7 +49,8 @@ function campTotal(siteCount: number, nights: number): number {
 
 /** GET /listReservations?date=&status=&from=&to= — スタッフ用予約一覧 */
 export const listReservations = onRequest(
-  { region: 'asia-northeast1', cors: false },
+  // 全予約を返し、職員画面が30秒ごとに呼ぶ。256MiB ではメモリ不足で落ちることがあった（2026-12-24）
+  { region: 'asia-northeast1', cors: false, memory: '512MiB' },
   async (req, res) => {
     if (setCors(req, res)) return;
     if (!checkRateLimit(req, res, 'listReservations')) return;
