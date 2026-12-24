@@ -47,6 +47,28 @@
     return html;
   }
 
+  /**
+   * 職員モードの完了画面に出す、お客様への確認メールの結果。
+   * mail はサーバの応答 confirmationMail（'sent'｜'failed'｜'skipped'・古いサーバは項目なし）。
+   * ★'sent' も「送った」だけで「届いた」ではない（宛先の打ち間違いは分からない）ので、届いたとは書かない。
+   */
+  function staffMailResultText(mail, hasEmail) {
+    if (!hasEmail) return 'メールアドレスが無いため、お客様への確認メールは送っていません。';
+    if (mail === 'sent') return 'お客様に予約確認メールを送りました。届かない時はお電話でご連絡ください。';
+    if (mail === 'failed' || mail === 'skipped') return '予約は登録済みですが、お客様への確認メールは送れていません。お電話でご連絡ください。';
+    return '確認メールの送信手続きをしました。届かない時はお電話でご連絡ください。';
+  }
+
+  /**
+   * 混雑の制限（429）とサーバの不調（500番台）の時の案内。入力の誤りではないので「入力をご確認ください」と言わない。
+   * retryAfterSec は、サーバが返す待ち時間（秒）。無ければ「少し」。
+   */
+  function busyMessage(retryAfterSec) {
+    var wait = retryAfterSec > 0 ? Math.ceil(retryAfterSec) + '秒ほど' : '少し';
+    return 'ただいま混み合っています。' + wait
+      + '待ってからもう一度お試しいただくか、お電話でご連絡ください（' + PARK_TEL + '・' + PARK_TEL_HOURS + '）。';
+  }
+
   return {
     PARK_TEL: PARK_TEL,
     PARK_TEL_HOURS: PARK_TEL_HOURS,
@@ -54,5 +76,7 @@
     SAUNA_EMAIL: SAUNA_EMAIL,
     CANCEL_POLICY_URL: CANCEL_POLICY_URL,
     cancelGuideHtml: cancelGuideHtml,
+    staffMailResultText: staffMailResultText,
+    busyMessage: busyMessage,
   };
 }));

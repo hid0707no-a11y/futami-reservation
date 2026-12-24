@@ -10,10 +10,12 @@
 <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-auth-compat.js"></script>
 <!-- 認証共通化 2026-05-05 Phase B-2：staff/staff2/staff_tennis.html で重複していたコードを集約 -->
-<script src="assets/js/auth-bootstrap.js?v=20260825" data-load-fn="loadData"></script>
+<script src="assets/js/auth-bootstrap.js?v=20261223" data-load-fn="loadData"></script>
 <!-- 施設×日付（＋時）の休止判定 isFacilitySlotClosed を index.html / staff.html と共有（2026-08-02）。
      ?v= はブラウザキャッシュ対策。読めなかった場合に備えて呼び出し側で typeof 判定する。 -->
-<script src="assets/js/availability.js?v=20260802"></script>
+<script src="assets/js/availability.js?v=20261223"></script>
+<!-- 表を出すか・休館日・時間の表記・確認文の判定（2026-12-23）。中身を変えたら ?v= を必ず上げる。 -->
+<script src="assets/js/staff-view.js?v=20261223"></script>
 <style>
 :root {
   --navy: #1e3a8a;
@@ -150,14 +152,39 @@ body {
   white-space: nowrap;
   padding: 0 2px;
 }
+/* 予約を読み込めていない時（2026-12-23） */
+.stale-band { background: #b91c1c; color: #fff; padding: 8px 12px; font-size: 13px; font-weight: 700; }
+.board-message { padding: 48px 16px !important; text-align: center; font-size: 15px; font-weight: 700; line-height: 2; white-space: normal; }
+.stale-band button, .board-message button { margin-left: 8px; padding: 6px 14px; border: 1px solid #9ca3af; border-radius: 6px; background: #fff; color: #111827; font-size: 13px; font-weight: 700; cursor: pointer; }
+@media print { .stale-band { display: none !important; } }
+/* いつの内容か（紙だけ）。貼った紙で答える時に、古い表だと気づけるようにする */
+.print-stamp { display: none; }
+.popup-notice { margin-bottom: 8px; padding: 8px 10px; border-radius: 8px; background: #fef3c7; color: #78350f; font-size: 14px; font-weight: 700; }
 .day-row-divider { border-top: 2px solid var(--navy) !important; }
 
-/* 印刷用 */
+/* 予約の続きのマスの「〃」は紙だけに出す（画面は色のつながりで分かる） */
+.tennis-table .booked .cont { display: none; }
+
+/* 印刷用（2026-12-23）。ブラウザの既定では背景色が刷られないので、色が無くても読める形にする：
+   予約のマスは黒文字と太い枠、続きのマスは「〃」。白文字は使わない。 */
 @media print {
-  .header { display: none; }
+  /* 見出し（何年何月の表か）は残し、ボタンと右下の同期の札だけ消す */
+  .header { position: static; display: flex; align-items: baseline; gap: 14px; padding: 0 0 4px; background: #fff; color: #000; box-shadow: none; }
+  .header-title { margin: 0; font-size: 13px; }
+  .header-row { display: block; }
+  .header .month-label { padding: 0; font-size: 15px; text-align: left; }
+  .print-stamp { display: block; font-size: 11px; line-height: 1.2; }
+  .header-row button, .header-row a, #syncIndicator, .popup-overlay { display: none !important; }
   .scroll-wrapper { max-height: none; overflow: visible; }
   .tennis-table { font-size: 9px; margin: 0; }
-  .tennis-table th, .tennis-table td { height: 16px; min-width: 28px; }
+  .tennis-table th, .tennis-table td { height: 16px; min-width: 28px; border-color: #6b7280; }
+  .tennis-table thead th, .tennis-table .day-cell, .tennis-table .court-label { position: static; color: #000; }
+  .tennis-table .booked {
+    background: #e5e7eb !important; color: #000; border: 1.5px solid #000;
+    -webkit-print-color-adjust: exact; print-color-adjust: exact;
+  }
+  .tennis-table .booked .cont { display: inline; }
+  .tennis-table .closed-cell, .tennis-table .facility-closed-cell { color: #000; }
   body { background: #fff; }
 }
 
@@ -236,14 +263,16 @@ body {
     <div class="month-label" id="monthLabel">2026年4月</div>
     <button onclick="changeMonth(1)">▶</button>
     <button class="today-btn" onclick="goToday()">今月</button>
-    <button class="print-btn" onclick="window.print()">🖨 印刷</button>
+    <button class="print-btn" onclick="printBoard()">🖨 印刷</button>
     <a href="staff2.html" class="back-btn">📅 月俯瞰</a>
     <a href="staff.html" class="back-btn">📋 詳細</a>
     <a href="staff_book.html" class="back-btn" style="background:#dbeafe;color:#1d4ed8">📝 予約画面で入力</a>
     <button onclick="doLogout()" class="back-btn" style="background:#fef2f2;color:#dc2626;margin-left:auto;font-size:12px;border:none;cursor:pointer">ログアウト</button>
   </div>
+  <div class="print-stamp" id="printStamp"></div>
 </header>
 
+<div class="stale-band" id="staleBand" style="display:none"></div>
 <div class="scroll-wrapper">
   <table class="tennis-table" id="tennisTable"></table>
 </div>
@@ -264,6 +293,10 @@ body {
 // API_BASE は assets/js/auth-bootstrap.js で window.API_BASE として定義済（2026-05-05 Phase B-2）
 // APIキーは廃止済み。Firebase Auth IDトークンのみで認証。
 
+// 判定の部品（assets/js/staff-view.js）。読めていない時は表を出さない＝空きの誤案内を防ぐ。
+const SV = (typeof NisshoStaffView === 'object' && NisshoStaffView !== null
+  && typeof NisshoStaffView.courtRowMode === 'function') ? NisshoStaffView : null;
+
 var BUSINESS_CAL = { defaultClosedDays: [2], forceOpen: [], forceClosed: [], facilityClosed: [] };
 function isRealIsoDateString(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
@@ -271,7 +304,8 @@ function isRealIsoDateString(value) {
   return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === value;
 }
 async function loadBusinessCal() {
-  const res = await fetch(API_BASE + '/businessCalendar?t=' + Date.now());
+  // fresh=1：サーバの60秒の控えを通さない（『休館・休止設定』で止めた直後に、空きに見せない）
+  const res = await fetch(API_BASE + '/businessCalendar?fresh=1&t=' + Date.now());
   if (!res.ok) throw new Error('businessCalendar HTTP ' + res.status);
   const data = await res.json();
   if (!data || !Array.isArray(data.defaultClosedDays)
@@ -280,7 +314,7 @@ async function loadBusinessCal() {
       || !Array.isArray(data.forceClosed) || !data.forceClosed.every(isRealIsoDateString)) {
     throw new Error('businessCalendar returned malformed data');
   }
-  BUSINESS_CAL = {
+  return {
     defaultClosedDays: data.defaultClosedDays.slice(),
     forceOpen: data.forceOpen.slice(),
     forceClosed: data.forceClosed.slice(),
@@ -299,13 +333,6 @@ function isCourtClosedAt(courtId, ds, time) {
   if (!lib || typeof lib.isFacilitySlotClosed !== 'function') return false;
   return lib.isFacilitySlotClosed(BUSINESS_CAL.facilityClosed, courtId, ds, time);
 }
-function isClosedDay(ds) {
-  if (BUSINESS_CAL.forceClosed && BUSINESS_CAL.forceClosed.includes(ds)) return true;
-  if (BUSINESS_CAL.forceOpen && BUSINESS_CAL.forceOpen.includes(ds)) return false;
-  var d = new Date(ds + 'T00:00:00');
-  return (BUSINESS_CAL.defaultClosedDays || [2]).includes(d.getDay());
-}
-
 const COURTS = [
   { id: 'court_1', label: 'A' },
   { id: 'court_2', label: 'B' },
@@ -325,7 +352,6 @@ for (let h = 8; h <= 21; h++) {
   if (h > 8) TIME_SLOTS.push(`${String(h).padStart(2,'0')}00`);
   TIME_SLOTS.push(`${String(h).padStart(2,'0')}30`);
 }
-function timeLabel(t) { return `${t.slice(0,2)}:${t.slice(2)}`; }
 function isHourStart(t) { return t.endsWith('00'); }
 function normalizeStoredTennisTimes(value) {
   if (typeof value !== 'string') return [];
@@ -356,7 +382,11 @@ let currentMonth = (function() {
   return { year: d.getFullYear(), month: d.getMonth() + 1 };
 })();
 let RESERVATIONS = [];
+let LIVE_IDS = new Set(); // 取り消し以外の全予約の内部ID（コート以外も含む）
 let LAST_SYNC = null;
+let LOAD_SEQ = 0;         // 読み込みを始めた順の番号
+let LOAD_APPLIED = 0;     // 表に出している読み込みの番号
+let LOAD_FAILED = false;  // 直近の読み込みが失敗したか
 
 function pad(n) { return n < 10 ? '0' + n : '' + n; }
 function dateStr(y, m, d) { return `${y}-${pad(m)}-${pad(d)}`; }
@@ -368,32 +398,74 @@ function todayStr() {
 }
 
 async function loadData() {
+  const seq = ++LOAD_SEQ;
   document.getElementById('syncIndicator').textContent = '同期中...';
   document.getElementById('syncIndicator').style.background = 'rgba(100,100,100,0.85)';
   try {
-    const authH = await getAuthHeader();
-    const [, res] = await Promise.all([
+    const [calendar, res] = await Promise.all([
       loadBusinessCal(),
-      fetch(API_BASE + '/listReservations?t=' + Date.now(), { headers: authH }),
+      staffFetch('/listReservations?t=' + Date.now()),
     ]);
     if (!res.ok) throw new Error('listReservations HTTP ' + res.status);
     const data = await res.json();
     if (!data || !Array.isArray(data.reservations)) throw new Error('listReservations returned malformed data');
+    // あとから始めた読み込みがもう表に出ていれば、この返事は古い（取り消した予約が戻ってしまう）
+    if (seq < LOAD_APPLIED) return;
+    LOAD_APPLIED = seq;
+    LOAD_FAILED = false;
+    BUSINESS_CAL = calendar;
+    const live = data.reservations.filter(r => r.status !== 'cancelled');
+    LIVE_IDS = new Set(live.map(r => r.id));
     // テニスコートのみ
-    RESERVATIONS = (data.reservations || [])
-      .filter(r => r.status !== 'cancelled')
+    RESERVATIONS = live
       .filter(r => Array.isArray(r.roomIds) && r.roomIds.some(id => id.startsWith('court_')));
     LAST_SYNC = new Date();
     document.getElementById('syncIndicator').textContent = '最終同期: ' + LAST_SYNC.toLocaleTimeString();
     document.getElementById('syncIndicator').style.background = 'rgba(40,140,80,0.85)';
     render();
+    syncOpenPopup();
   } catch (e) {
     console.error('load failed', e);
+    if (seq < LOAD_APPLIED) return; // あとから始めた読み込みは成功している
+    LOAD_FAILED = true;
     document.getElementById('syncIndicator').textContent = '同期エラー';
     document.getElementById('syncIndicator').style.background = 'rgba(220,40,40,0.85)';
+    render();
   }
 }
 setInterval(() => { if (_fbUser && !document.hidden) loadData(); }, 60000);
+// 別のタブから戻った時は、次の定期更新を待たずに読み直す（裏にいる間は更新が止まっているため）
+document.addEventListener('visibilitychange', () => { if (_fbUser && !document.hidden) loadData(); });
+
+// ===== 表を出してよいか（2026-12-23）=====
+// 読めていない時に表を出すと、全部「空き」に見える。判定は staff-view.js。
+function currentBoardState() {
+  return SV ? SV.boardState({ hasData: LAST_SYNC !== null, failed: LOAD_FAILED }) : 'failed';
+}
+function staleText() {
+  return SV.staleNotice(LAST_SYNC, new Date());
+}
+function retryLoad() {
+  if (!SV) { location.reload(); return; }
+  loadData();
+}
+// 表の代わりに出す中身。読めている時は null。赤い帯の出し入れもここで行う。
+function boardMessageHtml() {
+  const state = currentBoardState();
+  const band = document.getElementById('staleBand');
+  band.style.display = state === 'stale' ? '' : 'none';
+  document.body.classList.toggle('has-stale-band', state === 'stale');
+  if (state === 'stale') band.innerHTML = escapeHtml(staleText()) + '<button onclick="loadData()">再読み込み</button>';
+  if (state === 'loading') return '<tbody><tr><td class="board-message">予約を読み込んでいます…</td></tr></tbody>';
+  if (state === 'failed') return '<tbody><tr><td class="board-message">予約を読み込めていません。空き状況はまだ分かりません。<br><button onclick="retryLoad()">再読み込み</button></td></tr></tbody>';
+  return null;
+}
+function printBoard() {
+  const state = currentBoardState();
+  if (state === 'loading' || state === 'failed') { alert('予約を読み込めていないため、印刷できません。再読み込みしてからお試しください。'); return; }
+  if (state === 'stale' && !confirm(staleText() + '\nこのまま印刷しますか？')) return;
+  window.print();
+}
 
 // (date, courtId, time) → reservation を引くマップ
 // time は "0900" 形式（30分単位）
@@ -421,6 +493,12 @@ function buildLookup() {
 function render() {
   const { year, month } = currentMonth;
   document.getElementById('monthLabel').textContent = `${year}年${month}月`;
+  const boardMessage = boardMessageHtml();
+  if (boardMessage !== null) {
+    document.getElementById('tennisTable').innerHTML = boardMessage;
+    return;
+  }
+  document.getElementById('printStamp').textContent = SV.printStamp(LAST_SYNC, currentBoardState() === 'stale');
   const days = daysInMonth(year, month);
   const today = todayStr();
   const lookup = buildLookup();
@@ -441,7 +519,7 @@ function render() {
     const ds = dateStr(year, month, d);
     const dow = dayOfWeek(year, month, d);
     const dowLabel = '日月火水木金土'[dow];
-    const isClosed = isClosedDay(ds);
+    const isClosed = SV.isClosedDay(BUSINESS_CAL, ds);
     let dayCellCls = 'day-cell';
     if (dow === 0) dayCellCls += ' weekend-sun';
     if (dow === 6) dayCellCls += ' weekend-sat';
@@ -456,16 +534,15 @@ function render() {
       }
       html += `<td class="court-label">${court.label}</td>`;
 
-      // 休止設定（facilityClosed）。終日停止で、その日そのコートに予約が1件も無い場合だけ
-      // 1本の帯にまとめる。予約が残っている日は下のセル単位の分岐に落として予約を隠さない。
-      const courtClosedAllDay = isCourtClosedAt(court.id, ds);
-      const courtHasReservation = courtClosedAllDay
-        && TIME_SLOTS.some(t => lookup[`${ds}|${court.id}|${t}`]);
+      // 定休日と終日停止は、その日そのコートに予約が1件も無い場合だけ1本の帯にまとめる。
+      // 予約が残っている日は下のセル単位の分岐に落として予約を隠さない。
+      const rowMode = SV.courtRowMode(isClosed, isCourtClosedAt(court.id, ds),
+        TIME_SLOTS.some(t => lookup[`${ds}|${court.id}|${t}`]));
 
       // 各時間セル（30分単位）
-      if (isClosed) {
+      if (rowMode === 'closed') {
         html += `<td class="closed-cell" colspan="${TIME_SLOTS.length}" style="text-align:center">定 休 日</td>`;
-      } else if (courtClosedAllDay && !courtHasReservation) {
+      } else if (rowMode === 'stopped') {
         html += `<td class="facility-closed-cell all-day" colspan="${TIME_SLOTS.length}" style="text-align:center" title="休止設定中（『休館・休止設定』で解除できます）">休 止</td>`;
       } else {
         for (let ti = 0; ti < TIME_SLOTS.length; ti++) {
@@ -483,11 +560,14 @@ function render() {
             const color = colorForName(name);
             // 連続セルの最初だけ名前表示
             if (isContinuation) {
-              html += `<td class="booked" style="background:${color};${borderStyle}" onclick="showDetail('${res.id}')"></td>`;
+              html += `<td class="booked" style="background:${color};${borderStyle}" onclick="showDetail('${res.id}')"><span class="cont">〃</span></td>`;
             } else {
               const short = name.length > 4 ? name.slice(0, 3) + '…' : name;
               html += `<td class="booked" style="background:${color};${borderStyle}" onclick="showDetail('${res.id}')">${escapeHtml(short)}</td>`;
             }
+          } else if (isClosed) {
+            // 定休日に予約が残っているコートの、残りのマス。営業日の空きに見せない。
+            html += `<td class="closed-cell" style="${borderStyle}">${isHourStart(t) ? '休' : ''}</td>`;
           } else if (isCourtClosedAt(court.id, ds, t)) {
             // 休止設定中の枠（2026-08-02）。空きセルと区別できるよう斜線で潰す。
             // 「休」は時ちょうどのセルにだけ出す（30分側にも出すと表が読めなくなる）。
@@ -505,14 +585,36 @@ function render() {
   document.getElementById('tennisTable').innerHTML = html;
 }
 
+let POPUP_SHOWN = null; // 開いている詳細 { id, text（出している中身） }
+
 function showDetail(resId) {
   const r = RESERVATIONS.find(x => x.id === resId);
   if (!r) return;
-  // 予約番号表示（displayId 優先・既存予約は Auto ID 先頭6文字で代替）
-  const displayId = r.displayId || (r.id ? 'F-' + String(r.id).substring(0, 6).toUpperCase() : '');
-  document.getElementById('popupTitle').textContent = ((r.customer && r.customer.name) || '予約') + (displayId ? '（' + displayId + '）' : '');
-  document.getElementById('popupSub').textContent = `${r.startDate}`;
-  // 占有時間と部屋を整理（30分単位）
+  const c = detailContent(r);
+  document.getElementById('popupTitle').textContent = c.title;
+  document.getElementById('popupSub').textContent = c.sub;
+  document.getElementById('popupBody').innerHTML = c.body;
+  document.getElementById('popupOverlay').classList.add('show');
+  POPUP_SHOWN = { id: resId, text: JSON.stringify(c) };
+}
+
+// 開いたままの詳細を、更新後の一覧に合わせる。中身が同じなら触らない。
+function syncOpenPopup() {
+  if (!POPUP_SHOWN) return;
+  const r = RESERVATIONS.find(x => x.id === POPUP_SHOWN.id);
+  if (r && JSON.stringify(detailContent(r)) === POPUP_SHOWN.text) return;
+  const moved = !r && LIVE_IDS.has(POPUP_SHOWN.id); // コートの表から消えただけで、予約は生きている
+  const body = document.getElementById('popupBody');
+  if (r) showDetail(r.id);
+  else { body.innerHTML = ''; POPUP_SHOWN = null; } // 古い中身と取り消しのボタンを残さず、知らせだけにする
+  body.innerHTML = '<div class="popup-notice">'
+    + (r ? 'ほかの端末で変更されました'
+      : moved ? 'この予約はほかの施設に変更されました。「📋 詳細」の画面で確かめてください'
+      : 'この予約は取り消されました') + '</div>' + body.innerHTML;
+}
+
+// コートごとの利用時間 { court_1: ['0900', '0930'], … }（30分単位）
+function courtTimes(r) {
   const courts = {};
   for (const k of r.slots) {
     const parts = k.split('|');
@@ -523,20 +625,16 @@ function showDetail(resId) {
     if (!courts[c]) courts[c] = [];
     courts[c].push(...normalizeStoredTennisTimes(t));
   }
+  return courts;
+}
+
+// 詳細に出す中身 { title, sub, body }
+function detailContent(r) {
+  const displayId = SV.displayIdOf(r);
   let body = '';
-  for (const [cid, times] of Object.entries(courts)) {
+  for (const [cid, times] of Object.entries(courtTimes(r))) {
     const courtLabel = (COURTS.find(x => x.id === cid) || {}).label || cid;
-    times.sort();
-    const first = times[0];
-    const last = times[times.length - 1];
-    // 終了 = last + 30分
-    const lastH = parseInt(last.slice(0,2), 10);
-    const lastM = parseInt(last.slice(2), 10);
-    const endM = lastM + 30;
-    const endH = lastH + Math.floor(endM / 60);
-    const endMin = endM % 60;
-    const endLabel = `${String(endH).padStart(2,'0')}:${String(endMin).padStart(2,'0')}`;
-    body += `<div class="row"><span class="lbl">${courtLabel}コート</span><span>${timeLabel(first)}〜${endLabel}</span></div>`;
+    body += `<div class="row"><span class="lbl">${courtLabel}コート</span><span>${SV.tennisRanges(times)}</span></div>`;
   }
   if (r.customer && r.customer.phone) {
     body += `<div class="row"><span class="lbl">電話</span><a href="tel:${escapeHtml(r.customer.phone)}">${escapeHtml(r.customer.phone)}</a></div>`;
@@ -545,32 +643,46 @@ function showDetail(resId) {
     body += `<div class="row"><span class="lbl">備考</span><span>${escapeHtml(r.note)}</span></div>`;
   }
   // 顧客名を onclick の JS 文字列に埋め込むのは XSS になるため id だけ渡し、名前はハンドラ内で引く（2026-07-19）
-  body += `<div style="margin-top:12px;"><button onclick="cancelReservation('${resId}')" style="width:100%;padding:10px;background:#fef2f2;color:#dc2626;border:1px solid #fecaca;border-radius:6px;cursor:pointer;font-weight:700;">この予約をキャンセル</button></div>`;
-  document.getElementById('popupBody').innerHTML = body;
-  document.getElementById('popupOverlay').classList.add('show');
+  body += `<div style="margin-top:12px;"><button onclick="cancelReservation('${r.id}')" style="width:100%;padding:10px;background:#fef2f2;color:#dc2626;border:1px solid #fecaca;border-radius:6px;cursor:pointer;font-weight:700;">この予約をキャンセル</button></div>`;
+  return {
+    title: ((r.customer && r.customer.name) || '予約') + (displayId ? '（' + displayId + '）' : ''),
+    sub: `${r.startDate}`, body,
+  };
+}
+
+function cancelMessage(r) {
+  const c = r.customer || {};
+  return SV.cancelConfirmText({
+    name: c.name, startDate: r.startDate, endDate: r.endDate, overnight: false, displayId: SV.displayIdOf(r),
+    timeText: [...new Set(Object.values(courtTimes(r)).map(SV.tennisRanges))].join('／'), // どのコートも同じ時間なら1つ
+    roomNames: COURTS.filter(x => r.roomIds.includes(x.id)).map(x => x.label + 'コート'),
+    unit: '面', hasEmail: !!c.email, changeWhere: '「📋 詳細」の画面でこの予約を開き、そこ',
+  });
 }
 
 async function cancelReservation(resId) {
   const r = RESERVATIONS.find(x => x.id === resId);
-  const name = (r && r.customer && r.customer.name) || '';
-  if (!confirm((name || 'この予約') + ' をキャンセルしてもよろしいですか？')) return;
+  if (!r || !confirm(cancelMessage(r))) return;
   try {
-    const authH = await getAuthHeader();
-    const res = await fetch(API_BASE + '/cancelReservation', {
+    const res = await staffFetch('/cancelReservation', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authH },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: resId }),
     });
     if (!res.ok) { alert('キャンセルに失敗しました'); return; }
     closePopup();
     await loadData();
   } catch (e) {
-    alert('キャンセルに失敗しました');
+    if (isLoginExpired(e)) { alert('ログインが切れているため、取り消していません。ログインし直してください'); return; }
+    // 返事が届かなかっただけで、取り消しは済んでいるかもしれない
+    alert('取り消せたか確認できません。表を読み直します');
+    await loadData();
   }
 }
 
 function closePopup() {
   document.getElementById('popupOverlay').classList.remove('show');
+  POPUP_SHOWN = null;
 }
 
 // escapeHtml は assets/js/auth-bootstrap.js の共通実装（引用符もエスケープ）を使用（2026-07-19 集約）

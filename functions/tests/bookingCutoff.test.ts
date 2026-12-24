@@ -15,6 +15,7 @@ import {
   saunaStartMinutes,
   isSaunaLeadTimeClosed,
   slotHoursOnDate,
+  isBookingSlotEnded,
 } from '../src/lib/bookingCutoff';
 
 // JST の時刻から Date を作る（テストはどのTZでも同じ結果になること）
@@ -97,5 +98,40 @@ describe('★サーバ側と画面側のドリフト検出', () => {
     for (const slots of [[10, 11], [12, 13, 14], [15, 16], [17, 18, 19], [9], [23]]) {
       expect(ClientAvailability.saunaStartMinutes(slots)).toBe(saunaStartMinutes(slots));
     }
+  });
+});
+
+// 2026-12-23：開きっぱなしの画面から、もう終わった当日の枠が予約できていた（サウナ以外）。
+describe('利用時間がまるごと過ぎた枠か（isBookingSlotEnded）', () => {
+  const D = '2026-12-23';
+  const room27am = [8, 9, 10, 11].map(h => `room_27|${D}|${h}`);           // 〜12:00
+  const tennis9 = [`court_1|${D}|0900`, `court_1|${D}|0930`];             // 〜10:00
+
+  it('最後の枠の終わりちょうどから「終わり」・1分前と始まった後はまだ受ける', () => {
+    expect(isBookingSlotEnded(room27am, jst(`${D}T09:00:00`))).toBe(false);
+    expect(isBookingSlotEnded(room27am, jst(`${D}T11:59:00`))).toBe(false);
+    expect(isBookingSlotEnded(room27am, jst(`${D}T12:00:00`))).toBe(true);
+  });
+  it('テニスは30分枠＝9:30の枠は10:00に終わる', () => {
+    expect(isBookingSlotEnded(tennis9, jst(`${D}T09:59:00`))).toBe(false);
+    expect(isBookingSlotEnded(tennis9, jst(`${D}T10:00:00`))).toBe(true);
+  });
+  it('飛び飛びの時間は最後の枠で決める（ロッジ日帰り 10時と14時）', () => {
+    const lodge = [`lodge_a|${D}|14`, `lodge_a|${D}|10`];
+    expect(isBookingSlotEnded(lodge, jst(`${D}T14:30:00`))).toBe(false);
+    expect(isBookingSlotEnded(lodge, jst(`${D}T15:00:00`))).toBe(true);
+  });
+  it('★サーバは UTC で動く：UTC 03:00 は JST 12:00', () => {
+    expect(isBookingSlotEnded(room27am, new Date(`${D}T02:59:00Z`))).toBe(false);
+    expect(isBookingSlotEnded(room27am, new Date(`${D}T03:00:00Z`))).toBe(true);
+  });
+  it('宿泊（最後の枠が翌朝）は当日の遅い時刻でも当たらない', () => {
+    const stay = [`room_27|${D}|16`, `room_27|${D}|23`, 'room_27|2026-12-24|0', 'room_27|2026-12-24|9'];
+    expect(isBookingSlotEnded(stay, jst(`${D}T23:59:00`))).toBe(false);
+  });
+  it('空・読めない枠では締め切らない（形式の検査は他の仕事）', () => {
+    expect(isBookingSlotEnded([], jst(`${D}T23:59:00`))).toBe(false);
+    expect(isBookingSlotEnded(['room_27|bad|8'], jst(`${D}T23:59:00`))).toBe(false);
+    expect(isBookingSlotEnded([`room_27|${D}|x`], jst(`${D}T23:59:00`))).toBe(false);
   });
 });

@@ -4,8 +4,9 @@
 // 通常の貸切サウナと同じ枠名と時間帯を足す＝「貸切サウナ D（17:30-19:30）（ふたみの日）」。
 // 対象はお客様宛の自動返信メールと管理者宛の予約受付通知メール（createReservation のふたみの日ルート）。
 
-import { canonicalizeReservation } from '../src/lib/reservationPlans';
-import { planLabel, futamiSaunaPlanLabel } from '../src/lib/labels';
+import { RESERVATION_PLAN_RULES, canonicalizeReservation } from '../src/lib/reservationPlans';
+import { planLabel, roomLabel, futamiSaunaPlanLabel } from '../src/lib/labels';
+import { VALID_ROOM_IDS } from '../src/constants';
 
 const FUTAMI_DATE = '2026-10-23';
 const futamiSlots = (hours: number[]) => hours.map(h => `sauna_share|${FUTAMI_DATE}|${h}`);
@@ -51,5 +52,13 @@ describe('futamiSaunaPlanLabel：ふたみの日サウナのプラン名に枠�
       if (!r.ok) continue;
       expect(futamiSaunaPlanLabel(r.value.slots)).toMatch(/^貸切サウナ [A-D]（\d{2}:\d{2}-\d{2}:\d{2}）（ふたみの日）$/);
     }
+  });
+});
+
+describe('全プラン・全部屋に日本語の名前がある', () => {
+  // 名前が無いと、内部のID（day_27_am など）がそのままお客様のメールに載る。
+  it('予約を受けるプランと部屋は、IDそのものを返さない', () => {
+    expect(Object.keys(RESERVATION_PLAN_RULES).filter(id => planLabel(id) === id)).toEqual([]);
+    expect(Array.from(VALID_ROOM_IDS).filter(id => roomLabel(id) === id)).toEqual([]);
   });
 });

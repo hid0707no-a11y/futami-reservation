@@ -85,3 +85,30 @@ export function slotHoursOnDate(slotKeys: readonly string[], date: string): numb
   }
   return hours.sort((a, b) => a - b);
 }
+
+/** slot キーの時刻部 → その枠が終わる「0時からの分」。30分枠（HHMM・テニス）と1時間枠（整数の時）の2形式。 */
+function slotEndMinutes(time: string): number | null {
+  if (/^\d{4}$/.test(time)) return Number(time.slice(0, 2)) * 60 + Number(time.slice(2)) + 30;
+  if (/^\d{1,2}$/.test(time)) return (Number(time) + 1) * 60;
+  return null;
+}
+
+/**
+ * 選んだ枠が全部終わっているか（最後の枠の終わり <= 今）。
+ * 画面は表示した時の時刻で押せなくするだけなので、開きっぱなしの画面からの確定をここで止める。
+ * ★始まった後・終わる前は止めない（従来どおり受ける）。宿泊・キャンプは最後の枠が翌日なので当たらない。
+ */
+export function isBookingSlotEnded(slotKeys: readonly string[], now: Date): boolean {
+  let lastEndMs: number | null = null;
+  for (const key of slotKeys || []) {
+    const [, date, time] = String(key).split('|');
+    const endMin = slotEndMinutes(time || '');
+    // JST を明示（サーバは UTC）
+    const midnightJstMs = Date.parse(`${date}T00:00:00+09:00`);
+    // 読めない枠があれば締め切らない（形式の検査は他のバリデーションの仕事）
+    if (endMin === null || Number.isNaN(midnightJstMs)) return false;
+    const endMs = midnightJstMs + endMin * 60000;
+    if (lastEndMs === null || endMs > lastEndMs) lastEndMs = endMs;
+  }
+  return lastEndMs !== null && lastEndMs <= now.getTime();
+}

@@ -16,9 +16,11 @@ import { planLabel, roomLabels, formatTennisTimeRanges } from '../lib/labels';
 import { validateUpdateFields } from '../lib/validation';
 import {
   businessCalendarFromData,
+  findClosedDayInServiceDates,
   findClosedFacilitySlot,
   serviceDatesFromRange,
 } from '../lib/businessDays';
+import { SERVER_PLAN_PRICING, calculateCampPrice } from '../lib/pricingServer';
 import {
   RESERVATION_STATUS,
   ROOM_IDS,
@@ -34,11 +36,16 @@ import {
  *   超えると Firestore が commit ごと失敗し、職員には原因の分からない internal_error に見える。
  * ★さらに**出来上がる予約の slot 数**も MAX_SLOTS_PER_RESERVATION に収める（トランザクション内の
  *   2つ目のガード）。3区画3泊(207)→8区画(552 slot) は今回の書込みが 345＋2 で通ってしまうが、
- *   その予約は cancelReservation（全slot削除＋予約doc更新を1トランザクション）が 500 を超えて
+ *   その予約は cancelReservation（全slot削除＋予約doc更新＋audit_log を1トランザクション）が 500 を超えて
  *   **永久にキャンセルできなくなる**（2026-08-26 配信後レビューで発見）。
  * 2026-08-25 要望③で区画上限を 3→8 に広げた際に到達可能になった（旧上限3では最大416）。
  */
 const CAMP_SITE_CHANGE_FIXED_WRITES = 2; // 予約doc の update ＋ audit_log
+
+/** 区画数を変えた後のキャンプ料金（単価×区画数×泊数）。 */
+function campTotal(siteCount: number, nights: number): number {
+  return calculateCampPrice(SERVER_PLAN_PRICING.camp_stay as { basePrice: number }, { siteCount, nights });
+}
 
 /** GET /listReservations?date=&status=&from=&to= — スタッフ用予約一覧 */
 export const listReservations = onRequest(
@@ -240,16 +247,20 @@ export const changeCampSites = onRequest(
           };
         }
 
-
         // 停止中のキャンプ区画へ付け替えられないようにする（createReservation と同じ判定）。
         // 判定対象は「新しい」slots だけ＝元の区画が停止されても付け替え自体は妨げない
         // （むしろ停止区画から動かす操作なので通す必要がある）。
         // serviceDates は保存済みの startDate/endDate から復元する。canonical と同じ規約で
         // チェックアウト日を含まないため、「停止日にチェックアウトするだけ」の予約は弾かれない。
         const txCal = businessCalendarFromData(calendarDoc.exists ? calendarDoc.data() : {});
-        const txClosedFacility = findClosedFacilitySlot(
-          newSlots, txCal, serviceDatesFromRange(data.startDate, data.endDate));
+        const serviceDates = serviceDatesFromRange(data.startDate, data.endDate);
+        const txClosedFacility = findClosedFacilitySlot(newSlots, txCal, serviceDates);
         if (txClosedFacility) throw { code: 'facility_closed', detail: txClosedFacility };
+        // 休館日は区画を増やせない（新規予約・入れ替えと同じ）。減らす・同じ数の付け替えは、
+        // 承知で残した予約の整理に要るので通す。★detail は付けない＝画面が日付だけを出してしまう。
+        if (newCampSites.length > oldRoomIds.length && findClosedDayInServiceDates(serviceDates, txCal)) {
+          throw { code: 'closed_day' };
+        }
 
         const oldSlotSet = new Set(oldSlots);
         const slotsToWrite = newSlots.filter(k => !oldSlotSet.has(k));
@@ -270,7 +281,11 @@ export const changeCampSites = onRequest(
         }
 
         const newRefs = slotsToWrite.map(k => db.collection('slots').doc(k));
-        const newDocs = await Promise.all(newRefs.map(r => tx.get(r)));
+        const deleteRefs = slotsToDelete.map(k => db.collection('slots').doc(k));
+        const [newDocs, deleteDocs] = await Promise.all([
+          Promise.all(newRefs.map(r => tx.get(r))),
+          Promise.all(deleteRefs.map(r => tx.get(r))),
+        ]);
         const conflicts: string[] = [];
         newDocs.forEach((d, i) => {
           if (d.exists && (d.data() as any).reservationId !== id) {
@@ -278,11 +293,16 @@ export const changeCampSites = onRequest(
           }
         });
         if (conflicts.length > 0) throw { code: 'slot_conflict', conflicts };
+        // 手放す枠が他の予約の持ち物なら中止する（消すと、その区画がもう一度売れる。rebook と同じ考え）。
+        if (deleteDocs.some(d => d.exists && (d.data() as any).reservationId !== id)) {
+          throw {
+            code: 'camp_slot_owner_mismatch',
+            detail: 'この予約の元の区画の記録に食い違いがあります。キャンセルして取り直してください。',
+          };
+        }
 
         const now = admin.firestore.FieldValue.serverTimestamp();
-        slotsToDelete.forEach(k => {
-          tx.delete(db.collection('slots').doc(k));
-        });
+        deleteDocs.forEach((d, i) => { if (d.exists) tx.delete(deleteRefs[i]); });
 
         slotsToWrite.forEach((k, i) => {
           const [roomId, date, hourStr] = k.split('|');
@@ -296,11 +316,21 @@ export const changeCampSites = onRequest(
           });
         });
 
+        // 区画数が変わったら請求額も計算し直す（入れ替えの経路と同じ金額にそろえる）。
+        // ★料金を入れていない予約（職員の予約追加＝pricing null）は空のまま。支払いの記録も触らない。
+        const oldTotal: number | null = typeof data.pricing?.total === 'number' ? data.pricing.total : null;
+        const recalcTotal = oldTotal !== null && newCampSites.length !== oldRoomIds.length;
+        const newTotal = recalcTotal
+          ? campTotal(newCampSites.length, data.nights || serviceDates.length)
+          : oldTotal;
         tx.update(resRef, {
           roomIds: newCampSites,
           slots: newSlots,
           guestCount: newCampSites.length,
           updatedAt: now,
+          ...(recalcTotal
+            ? { 'pricing.total': newTotal, pricingMismatch: admin.firestore.FieldValue.delete() }
+            : {}),
         });
 
         const logRef = resRef.collection('audit_log').doc();
@@ -308,11 +338,11 @@ export const changeCampSites = onRequest(
           at: now,
           actor: ((req as any).auth?.email) || 'unknown',
           action: 'change_camp_sites',
-          before: { roomIds: oldRoomIds, sitesCount: oldRoomIds.length },
-          after: { roomIds: newCampSites, sitesCount: newCampSites.length },
+          before: { roomIds: oldRoomIds, sitesCount: oldRoomIds.length, pricingTotal: oldTotal },
+          after: { roomIds: newCampSites, sitesCount: newCampSites.length, pricingTotal: newTotal },
         });
 
-        return { newRoomIds: newCampSites, newSlots };
+        return { newRoomIds: newCampSites, newSlots, total: newTotal };
       });
 
       auditLog('reservation.change_camp_sites', { reservationId: id, newCampSites }, req);
@@ -320,12 +350,13 @@ export const changeCampSites = onRequest(
     } catch (e: any) {
       if (e?.code === 'not_found') { res.status(404).json({ error: 'not_found' }); return; }
       if (e?.code === 'invalid_status') { res.status(400).json({ error: 'invalid_status', detail: e.detail }); return; }
-      if (e?.code === 'camp_sites_too_many_slots') {
-        res.status(400).json({ error: 'camp_sites_too_many_slots', detail: e.detail });
+      if (e?.code === 'camp_sites_too_many_slots' || e?.code === 'camp_slot_owner_mismatch') {
+        res.status(400).json({ error: e.code, detail: e.detail });
         return;
       }
       if (e?.code === 'not_camp_reservation') { res.status(400).json({ error: 'not_camp_reservation' }); return; }
       if (e?.code === 'no_slots') { res.status(400).json({ error: 'no_slots' }); return; }
+      if (e?.code === 'closed_day') { res.status(400).json({ error: 'closed_day' }); return; }
       // createReservation と同じ error コード・同じ 400 で返す（画面側の分岐を増やさない）
       if (e?.code === 'facility_closed') { res.status(400).json({ error: 'facility_closed', detail: e.detail }); return; }
       if (e?.code === 'slot_conflict') { res.status(409).json({ error: 'slot_conflict', conflicts: e.conflicts }); return; }
@@ -368,6 +399,14 @@ export const cancelReservation = onRequest(
         const isCampRes = !!data.isCamp;
         const isTennisRes = !!data.isTennis;
         const seats = data.guestCount || 1;
+        // 誰が取り消したかを同じトランザクションで残す（読取は無いので、書込みの所で呼ぶ）。
+        const logCancel = () => tx.set(resRef.collection('audit_log').doc(), {
+          at: admin.firestore.FieldValue.serverTimestamp(),
+          actor: ((req as any).auth?.email) || 'unknown',
+          action: 'cancel',
+          before: { status: data.status ?? null },
+          after: { status: RESERVATION_STATUS.CANCELLED },
+        });
 
         // 旧キャンプ予約（2026-04-27以前・shared_slots方式）の互換維持
         const isLegacySharedCamp = isCampRes && slotKeys.length > 0 && slotKeys[0].startsWith('camp|');
@@ -381,6 +420,7 @@ export const cancelReservation = onRequest(
             updatedAt: admin.firestore.FieldValue.serverTimestamp(),
           });
 
+          logCancel();
           sharedDocs.forEach((d, i) => {
             if (!d.exists) return;
             const cur = d.data() as any;
@@ -409,6 +449,7 @@ export const cancelReservation = onRequest(
           cancelledAt: admin.firestore.FieldValue.serverTimestamp(),
           updatedAt: admin.firestore.FieldValue.serverTimestamp(),
         });
+        logCancel();
         slotDocs.forEach((d, i) => {
           if (d.exists && (d.data() as any).reservationId === id) {
             tx.delete(slotRefs[i]);
@@ -460,7 +501,7 @@ export const cancelReservation = onRequest(
         ]);
       }
 
-      auditLog('reservation.cancel', { reservationId: id, displayId: cancelDisplayId, customerName: cancelledData?.customer?.name || '' }, req);
+      auditLog('reservation.cancel', { reservationId: id, displayId: cancelDisplayId }, req);
       res.status(200).json({ id, status: 'cancelled' });
     } catch (e: any) {
       if (e?.code === 'not_found') {

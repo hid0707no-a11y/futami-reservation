@@ -353,3 +353,71 @@ describe('メール本文：サウナの利用回数（2026-12-03 運営要望�
     expect(transport.sendMail.mock.calls[0][0].text).not.toContain('利用回数');
   });
 });
+
+// ─────────────────────────────────────────────
+// 2026-12-23 レビュー：備考の改行・送信結果・ログの個人情報
+// ─────────────────────────────────────────────
+describe('備考のメール表記・送信の結果・ログ（2026-12-23 レビュー）', () => {
+  function reviewMail(over: Record<string, any> = {}) {
+    return {
+      planName: '宿泊（27畳）', roomName: '27畳', startDate: '2027-01-06', endDate: '2027-01-07',
+      customerName: '山田 太郎', customerPhone: '090-0000-0000', customerEmail: 'y@example.com',
+      note: '', reservationId: 'F-ABC123',
+      ...over,
+    } as any;
+  }
+  const FAKE_NOTICE = 'よろしく\n\n━━━━━━━━━━━━━━━━━━\n【お支払いのお願い】\n---- https://pay.example.com';
+
+  it('備考の罫線と空行は落とし、2行目以降は字下げする（公園の案内に見せかけられない）', async () => {
+    const { mail, transport } = loadMail({ smtp: true, staffEmail: 'staff@example.com' });
+    await mail.sendConfirmationEmail(reviewMail({ note: FAKE_NOTICE }));
+    await mail.sendStaffNotification(reviewMail({ note: FAKE_NOTICE }), 'new');
+    await mail.sendStaffNotification(reviewMail({ note: FAKE_NOTICE }), 'cancel');
+    for (const [sent] of transport.sendMail.mock.calls) {
+      expect(sent.text).toContain('\n備考：よろしく\n　【お支払いのお願い】\n　https://pay.example.com\n');
+    }
+    // 罫線は本文の枠の2本だけ
+    const lines: string[] = transport.sendMail.mock.calls[0][0].text.split('\n');
+    expect(lines.filter(l => l.startsWith('━')).length).toBe(2);
+  });
+
+  it('1行の備考は今までと同じ文面・箇条書きの「- 」も残る', () => {
+    const { mail } = loadMail({});
+    expect(mail.noteForMail('  初めて利用します -- よろしく ')).toBe('  初めて利用します -- よろしく ');
+    expect(mail.noteForMail('持ち物\n- タオル\r\n- 飲み物')).toBe('持ち物\n　- タオル\n　- 飲み物');
+    expect(mail.noteForMail('')).toBe('');
+    expect(mail.noteForMail(undefined)).toBe('');
+  });
+
+  it('確認メールの結果：送れたら sent・宛先なしと SMTP 未設定は skipped・失敗は例外', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    const ok = loadMail({ smtp: true });
+    await expect(ok.mail.sendConfirmationEmail(reviewMail())).resolves.toBe('sent');
+    await expect(ok.mail.sendConfirmationEmail(reviewMail({ customerEmail: '' }))).resolves.toBe('skipped');
+    await expect(loadMail({}).mail.sendConfirmationEmail(reviewMail())).resolves.toBe('skipped');
+    ok.transport.sendMail.mockRejectedValueOnce(new Error('smtp down'));
+    await expect(ok.mail.sendConfirmationEmail(reviewMail())).rejects.toThrow('smtp down');
+  });
+
+  it('★ログに宛先・氏名・電話を出さない（成功・失敗とも。予約番号で引ける）', async () => {
+    const logged: string[] = [];
+    const keep = (...args: any[]) => { logged.push(args.map(a => (a instanceof Error ? a.stack + JSON.stringify(a) : String(a))).join(' ')); };
+    jest.spyOn(console, 'log').mockImplementation(keep);
+    jest.spyOn(console, 'error').mockImplementation(keep);
+    const { mail, transport } = loadMail({ smtp: true, staffEmail: 'staff@example.com' });
+    const send = () => [
+      mail.sendConfirmationEmail(reviewMail()), mail.sendStaffNotification(reviewMail(), 'new'),
+      mail.sendCancellationEmail(reviewMail()),
+    ];
+    await Promise.all(send());
+    transport.sendMail.mockImplementation(async () => {
+      throw Object.assign(new Error('550 rejected y@example.com'), { responseCode: 550, rejected: ['y@example.com'] });
+    });
+    await Promise.allSettled(send());
+    const all = logged.join('\n');
+    expect(logged).toHaveLength(6);
+    expect(all).toContain('F-ABC123');
+    expect(all).toContain('550');
+    for (const pii of ['y@example.com', '山田', '090-0000-0000']) expect(all).not.toContain(pii);
+  });
+});

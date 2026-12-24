@@ -54,10 +54,11 @@ export function formatSaunaOptions(opts: SaunaOptionsLike | null | undefined): s
  * 形式: `F-XXXXXX` （F=Futami、Auto ID 先頭6文字を `toUpperCase()` で大文字化）
  *
  * 注意: 元の Auto ID は base62 (62文字種) だが、`toUpperCase()` で大小英字が
- * 同じ文字に潰れるため、生成空間は base36（36文字種）相当に圧縮される。
- * 衝突可能性: 36^6 ≈ 21億通り。1日100件・5年運用（18万件）で誕生日逆算 ≈ 0.001%。
- * 実用上は許容範囲。衝突が顕在化するスケール（年100万件）に達したら、
- * generateDisplayId 内で衝突検知 + 再試行に切替えるか、桁数を8文字に拡張する。
+ * 同じ文字に潰れるため、生成空間は base36（36文字種）相当に圧縮される。英字は数字の2倍出るので、
+ * 実際の重なりやすさは約15億通り分。
+ * 1組でも重なる確率: 1,000件 0.03%／5,000件 0.85%／1万件 3.3%／2万件 12.7%／18万件 ほぼ100%。
+ * 重なっても内部ID（Auto ID）は別なので、取消や変更は混線しない（作成直後に運営へ警告も飛ぶ）。
+ * ★予約の累計が1万件に近づいたら、桁数か採番方法を見直す。
  */
 export function generateDisplayId(autoId: string): string {
   if (!autoId) return '';

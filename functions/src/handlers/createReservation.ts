@@ -18,7 +18,7 @@ import { audit as auditLog, logMailFailure, logIdempotencyFailure } from '../lib
 import { formatCustomerAddress, formatPartyText, formatSaunaOptions, generateDisplayId } from '../lib/format';
 import { detectDisplayIdCollision } from '../lib/displayId';
 import { MailData, sendConfirmationEmail, sendStaffNotification, sendMonitorAlert } from '../lib/mail';
-import { validateReservationBody, isCustomerEmailRequired } from '../lib/validation';
+import { validateReservationBody, isCustomerEmailRequired, sanitizeCustomer } from '../lib/validation';
 import { VALID_ROOM_IDS } from '../constants';
 import { getFutamiDaysFresh } from '../lib/futamiDays';
 import {
@@ -27,14 +27,17 @@ import {
   findClosedFacilitySlot,
   getBusinessCalendarFresh,
 } from '../lib/businessDays';
-import { canonicalizeReservation, lodgeConflictGroups } from '../lib/reservationPlans';
-import { isSaunaLeadTimeClosed, slotHoursOnDate } from '../lib/bookingCutoff';
+import { canonicalizeReservation, lodgeConflictGroups, lodgeConflictKeys } from '../lib/reservationPlans';
+import { isBookingSlotEnded, isSaunaLeadTimeClosed, slotHoursOnDate } from '../lib/bookingCutoff';
 import { isSaunaReservation } from '../lib/notifyRecipients';
 import { planLabel, futamiSaunaPlanLabel, roomLabels, formatTennisTimeRanges } from '../lib/labels';
-import { computeServerPricing } from '../lib/pricingServer';
+import { computeServerPricing, PricingMismatch } from '../lib/pricingServer';
 import { isSaunaVisit, saunaVisitLabel } from '../lib/saunaVisit';
-import { legacyTennisKeysForCanonicalSlots, alternateSaunaKeys } from '../lib/slotKeys';
-import { checkIdempotency as checkIdempotencyFs, saveIdempotencyKey as saveIdempotencyKeyFs } from '../lib/idempotency';
+import { legacyTennisKeysForCanonicalSlots, alternateSaunaKeys, slotOwnersFromDocs } from '../lib/slotKeys';
+import {
+  IdempotencyTicket, idempotencyTicket, reservationBodyHash,
+  checkIdempotency, readReplayInTx, writeKeyInTx, appendConfirmationMail,
+} from '../lib/idempotency';
 
 /**
  * displayId 衝突時の運用エスカレーション。
@@ -113,8 +116,82 @@ function validateAndRespond(body: any, res: any, isStaff: boolean): boolean {
   return true;
 }
 
-const checkIdempotency = (req: any, res: any) => checkIdempotencyFs(db, req, res);
-const saveIdempotencyKey = (req: any, response: any) => saveIdempotencyKeyFs(db, req, response);
+/** 申告額とサーバ計算の食い違いを1件ログに出す（予約は止めない）。入れ替え（rebook）も同じものを使う。 */
+export function logPricingMismatch(meta: Record<string, any>, mismatch: PricingMismatch | null): void {
+  if (!mismatch) return;
+  console.error(JSON.stringify({
+    severity: 'WARNING',
+    audit: true,
+    action: 'pricing.mismatch',
+    ...meta,
+    claimedTotal: mismatch.claimedTotal,
+    computedTotal: mismatch.computedTotal,
+  }));
+}
+
+/** 成立した予約。response はそのまま画面へ返し、再送用にも保存する中身。 */
+interface CreatedReservation {
+  id: string;
+  displayId: string;
+  response: Record<string, any>;
+}
+
+/**
+ * 3経路（テニス／ふたみの日サウナ／通常）に共通のトランザクションの外枠。
+ * 冪等キーは「最初に読む・予約と一緒に書く」＝経路ごとに書くと片方だけ直し忘れるので1か所に置く。
+ * 同じキーで既に成立していれば create は呼ばず、保存済みの応答を replay で返す。
+ */
+async function runCreateTx(
+  ticket: IdempotencyTicket | null,
+  create: (tx: admin.firestore.Transaction) => Promise<CreatedReservation>,
+): Promise<{ replay: any; created: null } | { replay: null; created: CreatedReservation }> {
+  return db.runTransaction(async tx => {
+    const replay = await readReplayInTx(tx, ticket);
+    if (replay) return { replay, created: null };
+    const created = await create(tx);
+    writeKeyInTx(tx, ticket, created.response);
+    return { replay: null, created };
+  });
+}
+
+/**
+ * 成立後の共通処理：メール2通 → 予約番号の重複確認 → ログ → 201。
+ * どれが失敗しても予約は成立のまま。確認メールの結果だけは応答に載せる
+ * （職員画面が、送れていないのに「お客様に確認メールを送りました」と出していた）。
+ */
+async function respondCreated(
+  req: any,
+  res: any,
+  ticket: IdempotencyTicket | null,
+  created: CreatedReservation,
+  mailData: MailData,
+  meta: { planId: string; roomIds: string[]; startDate: string; type: string; seats?: number },
+): Promise<void> {
+  const { id, displayId } = created;
+  const { type } = meta;
+  // #7 メール送信は応答前に await（Gen2 は応答後 CPU スロットリングで未完になり得る）
+  const [confirmationMail] = await Promise.all([
+    sendConfirmationEmail(mailData).then(
+      // 送ったと言い切れる時だけ sent（お客様への連絡漏れを防ぐ側に倒す）
+      result => (result === 'sent' ? 'sent' : 'skipped'),
+      e => {
+        logMailFailure('confirmation', { reservationId: id, type }, req)(e);
+        return 'failed';
+      },
+    ),
+    sendStaffNotification(mailData, 'new')
+      .catch(logMailFailure('staff', { reservationId: id, type, kind: 'new' }, req)),
+  ]);
+  // #11 displayId 衝突検知を応答前に await（旧 fire-and-forget は CPU スロットリングで未実行→検知漏れ。
+  //     完全な衝突“防止”（tx内一意確保）は採番3経路に跨るため別途）
+  try {
+    const c = await detectDisplayIdCollision(db, displayId, id);
+    if (c.collided) await escalateDisplayIdCollision(displayId, id, c.existingIds, type);
+  } catch (e: any) { console.error('[collision-check] failed:', e?.message || e); }
+  auditLog('reservation.create', { reservationId: id, displayId, ...meta }, req);
+  await appendConfirmationMail(db, ticket, confirmationMail).catch(logIdempotencyFailure(id, req));
+  res.status(201).json({ ...created.response, confirmationMail });
+}
 
 export const createReservation = onRequest(
   { region: 'asia-northeast1', cors: false },
@@ -157,7 +234,10 @@ export const createReservation = onRequest(
 
       if (!validateAndRespond(body, res, createdBy === 'staff')) return;
       // 旧payloadで既に成立した予約の応答再取得を、canonical移行後も先に通す。
-      if (!(await checkIdempotency(req, res))) return;
+      const ticket = idempotencyTicket(db, req, reservationBodyHash(body));
+      if (!(await checkIdempotency(ticket, res))) return;
+      // ここから先（保存・メール）は、検証済みの項目だけにした customer を使う（★4）。
+      customer = sanitizeCustomer(customer);
 
       // planId/room/date/slots をサーバ側カタログから再導出し、完全一致した予約だけを受理する。
       // 以降の分岐・Firestore書込みではクライアント申告値でなくcanonical値を使用する。
@@ -200,6 +280,15 @@ export const createReservation = onRequest(
           return;
         }
       }
+      // 利用時間がまるごと過ぎた当日の枠は受けない（サウナ以外の当日枠。開きっぱなしの画面からの確定）。
+      // ★始まった後・終わる前は従来どおり受ける。職員は電話で受けた分の後入力があるので対象外。
+      if (createdBy !== 'staff' && isBookingSlotEnded(slots, new Date())) {
+        res.status(400).json({
+          error: 'booking_slot_ended',
+          detail: 'ご利用時間が終わっている枠です。別の時間をお選びください',
+        });
+        return;
+      }
 
       // サウナの利用回数（2026-12-03 運営要望）。サウナ予約（通常・ふたみの日）のときだけ保存する。
       // 値は validateReservationBody が3種に絞り済み。未選択（古い画面・職員の電話受付）は null＝
@@ -228,16 +317,9 @@ export const createReservation = onRequest(
       });
       const serverPricing = pricingResult?.pricing ?? null;
       const pricingMismatch = pricingResult?.mismatch ?? null;
-      if (pricingMismatch) {
-        console.error(JSON.stringify({
-          severity: 'WARNING',
-          audit: true,
-          action: 'pricing.mismatch',
-          planId, startDate, createdBy,
-          claimedTotal: pricingMismatch.claimedTotal,
-          computedTotal: pricingMismatch.computedTotal,
-        }));
-      }
+      logPricingMismatch({ planId, startDate, createdBy }, pricingMismatch);
+      // 完了画面はこの金額を出す（計算しない職員の予約追加は null）。
+      const total = serverPricing?.total ?? null;
 
       // 定休日はcanonical planから導出したサービス提供日だけで判定する。
       // checkout時刻の推測やクライアントslot省略に依存しない。
@@ -263,7 +345,7 @@ export const createReservation = onRequest(
       const isTennis = canonical.kind === 'tennis' && isTennisPayload(roomIds);
       if (isTennis) {
         try {
-          const tennisResult = await db.runTransaction(async tx => {
+          const { replay, created } = await runCreateTx(ticket, async tx => {
             const calendarDoc = await tx.get(db.doc('config/business_calendar'));
             const txCal = businessCalendarFromData(calendarDoc.exists ? calendarDoc.data() : {});
             const txClosedDay = findClosedDayInServiceDates(canonical.serviceDates, txCal);
@@ -309,14 +391,18 @@ export const createReservation = onRequest(
                 reservationId: resRef.id, createdAt: now,
               });
             });
-            return { id: resRef.id, displayId };
+            return {
+              id: resRef.id, displayId,
+              response: { reservationId: displayId, internalId: resRef.id, status: 'confirmed', isTennis: true, total },
+            };
           });
+          if (!created) { res.status(200).json(replay); return; }
           const mailData: MailData = {
             planName: planLabel(planId), roomName: roomLabels(roomIds), startDate, endDate,
             planId, roomIds,
             customerName: customer.name, customerKana: customer.kana || '', customerPhone: customer.phone,
             customerEmail: customer.email || '', customerAddress: formatCustomerAddress(customer),
-            note: note || '', reservationId: tennisResult.displayId, isTennis: true,
+            note: note || '', reservationId: created.displayId, isTennis: true,
             timeText: formatTennisTimeRanges(slots) || undefined,
             // テニスは「ご利用予定人数(目安)」＝ pricing.sportGuestEstimate（職員経路は
             // serverPricing=null なので guests.adult の単純人数が採用される）。
@@ -325,22 +411,7 @@ export const createReservation = onRequest(
               sportGuestEstimate: serverPricing?.sportGuestEstimate,
             }) || undefined,
           };
-          // #7 メール送信は応答前に await（Gen2 は応答後 CPU スロットリングで未完になり得る）
-          await Promise.allSettled([
-            sendConfirmationEmail(mailData).catch(logMailFailure('confirmation', { reservationId: tennisResult.id, type: 'tennis' }, req)),
-            sendStaffNotification(mailData, 'new').catch(logMailFailure('staff', { reservationId: tennisResult.id, type: 'tennis', kind: 'new' }, req)),
-          ]);
-          // #11 displayId 衝突検知を応答前に await（旧 fire-and-forget は CPU スロットリングで未実行→検知漏れ。
-          //     完全な衝突“防止”（tx内一意確保）は採番3経路に跨るため別途）
-          try {
-            const c = await detectDisplayIdCollision(db, tennisResult.displayId, tennisResult.id);
-            if (c.collided) await escalateDisplayIdCollision(tennisResult.displayId, tennisResult.id, c.existingIds, 'tennis');
-          } catch (e: any) { console.error('[collision-check] failed:', e?.message || e); }
-          auditLog('reservation.create', { reservationId: tennisResult.id, displayId: tennisResult.displayId, planId, roomIds, startDate, customerName: customer.name, type: 'tennis' }, req);
-          const tennisResp = { reservationId: tennisResult.displayId, internalId: tennisResult.id, status: 'confirmed', isTennis: true };
-          // #6 冪等性キー保存を応答前に await（保存前リトライの素通り窓を塞ぐ）
-          await saveIdempotencyKey(req, tennisResp).catch(logIdempotencyFailure(tennisResult.id, req));
-          res.status(201).json(tennisResp);
+          await respondCreated(req, res, ticket, created, mailData, { planId, roomIds, startDate, type: 'tennis' });
           return;
         } catch (e: any) {
           if (e?.code === 'slot_conflict') {
@@ -382,7 +453,7 @@ export const createReservation = onRequest(
         }
 
         try {
-          const result = await db.runTransaction(async tx => {
+          const { replay, created } = await runCreateTx(ticket, async tx => {
             const [calendarDoc, specialDaysDoc] = await Promise.all([
               tx.get(db.doc('config/business_calendar')),
               tx.get(db.doc('config/special_days')),
@@ -437,15 +508,21 @@ export const createReservation = onRequest(
                 reservationId: resRef.id, createdAt: now,
               });
             });
-            return { id: resRef.id, displayId };
+            return {
+              id: resRef.id, displayId,
+              response: {
+                reservationId: displayId, internalId: resRef.id, status: 'confirmed', isFutamiDay: true, seats, total,
+              },
+            };
           });
+          if (!created) { res.status(200).json(replay); return; }
           const mailData: MailData = {
             // 2026-09-23 運営要望：プラン名に枠名と時間帯を出す（例: 貸切サウナ D（17:30-19:30）（ふたみの日））。
             planName: futamiSaunaPlanLabel(slots), roomName: 'サンセットサウナ（ふたみの日）', startDate, endDate,
             planId, roomIds: ['sauna_share'],
             customerName: customer.name, customerKana: customer.kana || '', customerPhone: customer.phone,
             customerEmail: customer.email || '', customerAddress: formatCustomerAddress(customer),
-            note: note || '', reservationId: result.displayId, guestCount: seats, isFutamiDay: true,
+            note: note || '', reservationId: created.displayId, guestCount: seats, isFutamiDay: true,
             partyText: formatPartyText({
               planId, roomIds: ['sauna_share'], createdBy: formKind, guests, guestCount: seats,
             }) || undefined,
@@ -453,21 +530,8 @@ export const createReservation = onRequest(
             saunaOptionsText: formatSaunaOptions(serverPricing?.saunaOptions) || undefined,
             saunaVisitText,
           };
-          // #7 メール送信は応答前に await
-          await Promise.allSettled([
-            sendConfirmationEmail(mailData).catch(logMailFailure('confirmation', { reservationId: result.id, type: 'futami_sauna', seats }, req)),
-            sendStaffNotification(mailData, 'new').catch(logMailFailure('staff', { reservationId: result.id, type: 'futami_sauna', kind: 'new' }, req)),
-          ]);
-          // #11 displayId 衝突検知を応答前に await
-          try {
-            const c = await detectDisplayIdCollision(db, result.displayId, result.id);
-            if (c.collided) await escalateDisplayIdCollision(result.displayId, result.id, c.existingIds, 'futami_sauna');
-          } catch (e: any) { console.error('[collision-check] failed:', e?.message || e); }
-          auditLog('reservation.create', { reservationId: result.id, displayId: result.displayId, planId, roomIds, startDate, customerName: customer.name, type: 'futami_sauna', seats }, req);
-          const futamiResp = { reservationId: result.displayId, internalId: result.id, status: 'confirmed', isFutamiDay: true, seats };
-          // #6 冪等性キー保存を応答前に await
-          await saveIdempotencyKey(req, futamiResp).catch(logIdempotencyFailure(result.id, req));
-          res.status(201).json(futamiResp);
+          await respondCreated(req, res, ticket, created, mailData,
+            { planId, roomIds, startDate, type: 'futami_sauna', seats });
           return;
         } catch (e: any) {
           if (e?.code === 'slot_conflict') {
@@ -492,7 +556,7 @@ export const createReservation = onRequest(
         : null;
 
       // ===== 通常プラン（slots collection）=====
-      const result = await db.runTransaction(async tx => {
+      const { replay, created } = await runCreateTx(ticket, async tx => {
         const calendarDoc = await tx.get(db.doc('config/business_calendar'));
         const txCal = businessCalendarFromData(calendarDoc.exists ? calendarDoc.data() : {});
         const txClosedDay = findClosedDayInServiceDates(canonical.serviceDates, txCal);
@@ -516,8 +580,8 @@ export const createReservation = onRequest(
         const alternateKeys = isRegularSauna ? alternateSaunaKeys(slots, 'sauna_share') : [];
         const alternateRefs = alternateKeys.map(key => db.collection('slots').doc(key));
         // ロッジの相互占有（連泊の中日 10-15時 に slot が無く lodge_day と重ならない穴）。
-        // サウナの alternateKeys が OR（どれか在れば競合）なのに対し、こちらは
-        // グループ内の全キーが揃って初めて競合（AND）＝lib/reservationPlans.ts に理由を記載。
+        // サウナの alternateKeys が OR（どれか在れば競合）なのに対し、こちらはグループ内の全キーが
+        // 揃い、かつ持ち主が同じ時だけ競合（AND）＝lib/reservationPlans.ts に理由を記載。
         const lodgeGroups = lodgeConflictGroups(planId, roomIds, startDate, endDate);
         const lodgeKeys = Array.from(new Set(lodgeGroups.flat()));
         const lodgeRefs = lodgeKeys.map(key => db.collection('slots').doc(key));
@@ -526,16 +590,10 @@ export const createReservation = onRequest(
           Promise.all(alternateRefs.map((ref: any) => tx.get(ref))),
           Promise.all(lodgeRefs.map((ref: any) => tx.get(ref))),
         ]);
-        const lodgeExists = new Map<string, boolean>(
-          lodgeKeys.map((key, i) => [key, (lodgeDocs[i] as any).exists]),
-        );
-        const lodgeConflicts = lodgeGroups
-          .filter(group => group.length > 0 && group.every(key => lodgeExists.get(key)))
-          .flat();
         const conflicts = [
           ...slotDocs.map((d: any, i: number) => (d.exists ? slots[i] : null)),
           ...alternateDocs.map((d: any, i: number) => (d.exists ? alternateKeys[i] : null)),
-          ...lodgeConflicts,
+          ...lodgeConflictKeys(lodgeGroups, slotOwnersFromDocs(lodgeKeys, lodgeDocs)),
         ].filter((x: any) => x !== null);
         if (conflicts.length > 0) throw { code: 'slot_conflict', conflicts };
 
@@ -564,8 +622,15 @@ export const createReservation = onRequest(
             reservationId: resRef.id, createdAt: now,
           });
         });
-        return { id: resRef.id, displayId };
+        return {
+          id: resRef.id, displayId,
+          response: {
+            reservationId: displayId, internalId: resRef.id, status: 'confirmed',
+            ...(isCamp ? { isCamp: true, sites: roomIds.length } : {}), total,
+          },
+        };
       });
+      if (!created) { res.status(200).json(replay); return; }
 
       const roomNameForMail = isCamp
         ? roomIds.map((r: string) => '区画' + ['①','②','③','④','⑤','⑥','⑦','⑧'][parseInt(r.split('_')[1], 10) - 1]).join('・')
@@ -575,7 +640,7 @@ export const createReservation = onRequest(
         planId, roomIds,
         customerName: customer.name, customerKana: customer.kana || '', customerPhone: customer.phone,
         customerEmail: customer.email || '', customerAddress: formatCustomerAddress(customer),
-        note: note || '', reservationId: result.displayId,
+        note: note || '', reservationId: created.displayId,
         ...(isCamp ? { isCamp: true, guestCount: roomIds.length } : {}),
         // キャンプは「区画数」＋（職員入力があれば）人数、宿泊は3区分、みどりの広場は
         // 目安人数、通常サウナは guestCount。入力欄が無いプラン（日帰り各室・ロッジの
@@ -590,22 +655,8 @@ export const createReservation = onRequest(
         saunaOptionsText: formatSaunaOptions(serverPricing?.saunaOptions) || undefined,
         saunaVisitText,
       };
-      // #7 メール送信は応答前に await
-      await Promise.allSettled([
-        sendConfirmationEmail(mailData).catch(logMailFailure('confirmation', { reservationId: result.id, type: isCamp ? 'camp' : 'normal' }, req)),
-        sendStaffNotification(mailData, 'new').catch(logMailFailure('staff', { reservationId: result.id, type: isCamp ? 'camp' : 'normal', kind: 'new' }, req)),
-      ]);
-      // #11 displayId 衝突検知を応答前に await
-      try {
-        const c = await detectDisplayIdCollision(db, result.displayId, result.id);
-        if (c.collided) await escalateDisplayIdCollision(result.displayId, result.id, c.existingIds, isCamp ? 'camp' : 'normal');
-      } catch (e: any) { console.error('[collision-check] failed:', e?.message || e); }
-      auditLog('reservation.create', { reservationId: result.id, displayId: result.displayId, planId, roomIds, startDate, customerName: customer.name, type: isCamp ? 'camp' : 'normal' }, req);
-      const normalResp = { reservationId: result.displayId, internalId: result.id, status: 'confirmed', ...(isCamp ? { isCamp: true, sites: roomIds.length } : {}) };
-      // #6 冪等性キー保存を応答前に await
-      await saveIdempotencyKey(req, normalResp).catch(logIdempotencyFailure(result.id, req));
-
-      res.status(201).json(normalResp);
+      await respondCreated(req, res, ticket, created, mailData,
+        { planId, roomIds, startDate, type: isCamp ? 'camp' : 'normal' });
     } catch (e: any) {
       if (e?.code === 'slot_conflict') {
         res.status(409).json({ error: 'slot_conflict', conflicts: e.conflicts });

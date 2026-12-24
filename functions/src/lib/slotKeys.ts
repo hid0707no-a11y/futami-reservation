@@ -26,3 +26,19 @@ export function alternateSaunaKeys(slots: string[], targetRoomId: 'sauna' | 'sau
     return `${targetRoomId}|${date}|${hour}`;
   });
 }
+
+/**
+ * 読み取った枠の doc から「枠キー → 予約ID」を作る。taken が false の枠（空き・自分の枠）は入れない。
+ * 新規予約と入れ替えで同じ持ち主の見方をするため、ここに1つだけ置く。
+ */
+export function slotOwnersFromDocs(
+  keys: readonly string[],
+  docs: readonly any[],
+  taken: (doc: any) => boolean = doc => doc.exists,
+): Map<string, string> {
+  const owners = new Map<string, string>();
+  keys.forEach((key, i) => {
+    if (taken(docs[i])) owners.set(key, String(docs[i].data()?.reservationId ?? ''));
+  });
+  return owners;
+}

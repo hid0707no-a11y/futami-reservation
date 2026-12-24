@@ -9,8 +9,8 @@ name: CI
 #   1. functions/ の TypeScript ビルド（tsc）
 #   2. functions/ の jest ユニットテスト
 #   3. scripts/verify_pricing.js（料金表 SSOT 照合）
-#   4. HTML inline script の構文チェック
-#   5. merge conflict マーカー / credential leak / SHEET_HEADERS タグ強制
+#   4. HTML inline script と .js ファイルの構文チェック
+#   5. merge conflict マーカー / credential leak / 個人情報 / SHEET_HEADERS・許可リストのタグ強制
 #  integration job（2026-05-13 追加）:
 #   6. Firestore Emulator 起動 + tests/integration/ 配下を実行
 #      （emulator は Java 必要・firebase-tools 経由で起動）
@@ -59,9 +59,11 @@ jobs:
 
       - name: HTML inline script syntax check
         run: |
-          node -e "
+          # 対象を並べて書くと、後から増えた画面が検査から漏れる（staff_book.html が漏れていた）
+          git ls-files -z '*.html' | node -e "
             const fs = require('fs');
-            const files = ['index.html', 'staff.html', 'staff2.html', 'staff_tennis.html'];
+            const files = fs.readFileSync(0, 'utf8').split('\0').filter(Boolean);
+            if (files.length === 0) { console.error('HTML が1本も見つかりません'); process.exit(1); }
             let errors = 0;
             files.forEach(f => {
               const html = fs.readFileSync(f, 'utf8');
@@ -74,41 +76,41 @@ jobs:
               }
             });
             if (errors > 0) { console.error('Total errors: ' + errors); process.exit(1); }
-            console.log('All HTML inline scripts: syntax OK');
+            console.log('All HTML inline scripts: syntax OK (' + files.length + ' files)');
           "
 
+      - name: JS file syntax check
+        # assets/js/auth-bootstrap.js は jest が読まない。壊れると職員画面が全部ログインできなくなる。
+        run: git ls-files -z '*.js' | xargs -0 -n1 node --check
+
+      # ここから下の3つの検査は git grep で追跡ファイルだけを見る。
+      # grep -r だと --exclude-dir=lib（ビルド成果物よけ）が functions/src/lib/ まで外してしまう。
+      # git grep の終了コード: 0=見つかった / 1=無い / それ以外=検査できていない（必ず失敗にする）
       - name: Check for merge conflict markers
         run: |
-          if grep -rnE '^(<{7}|={7}|>{7})( |$)' \
-              --include='*.html' --include='*.ts' --include='*.js' --include='*.md' \
-              --exclude-dir=node_modules --exclude-dir=lib .; then
-            echo "❌ Merge conflict markers found"
-            exit 1
-          fi
-          echo "✅ No merge conflict markers"
+          set +e
+          git grep -nE '^(<{7}|={7}|>{7})( |$)' -- '*.html' '*.ts' '*.js' '*.md'
+          case $? in
+            0) echo "❌ Merge conflict markers found"; exit 1 ;;
+            1) echo "✅ No merge conflict markers" ;;
+            *) echo "❌ 検査を実行できませんでした"; exit 1 ;;
+          esac
 
       - name: Credential leak scan
         # pre-commit hook §4 と同等のチェック。--no-verify バイパス対策。
+        # 一覧の正本 = hooks/secret_patterns.txt（コメント行と空行は必ず落とす）。
         # Firebase apiKey（クライアント公開OK）は除外リストで誤検知防止。
+        # 見つけた値はログに出さない（公開リポジトリの Actions のログは誰でも読める）。
         run: |
           set +e
-          MATCHES=$(grep -rnE \
-            -e "'[a-f0-9]{64}'" \
-            -e "sk-[A-Za-z0-9_-]{40,}" \
-            -e "sk_live_[A-Za-z0-9]{20,}" \
-            -e "rk_live_[A-Za-z0-9]{20,}" \
-            -e "ghp_[A-Za-z0-9]{30,}" \
-            -e "github_pat_[A-Za-z0-9_]{50,}" \
-            -e "sk-ant-[A-Za-z0-9_-]{50,}" \
-            -e "Bearer [A-Za-z0-9_.-]{40,}" \
-            --include='*.html' --include='*.js' --include='*.ts' \
-            --include='*.md' --include='*.py' --include='*.sh' \
-            --include='*.json' --include='*.yaml' --include='*.yml' \
-            --exclude-dir=node_modules --exclude-dir=lib --exclude-dir=.git . \
-            2>/dev/null \
-            | grep -v "AIzaSyDS4b-ukVqd1iiMo7DeRIB2tzKwrt-or10")
+          grep -vE '^[[:space:]]*(#|$)' hooks/secret_patterns.txt > /tmp/secret_rules.txt
+          [ -s /tmp/secret_rules.txt ] || { echo "❌ hooks/secret_patterns.txt を読めません"; exit 1; }
+          LC_ALL=C git grep -nE -f /tmp/secret_rules.txt -- '*.html' '*.js' '*.ts' '*.md' \
+            '*.py' '*.sh' '*.json' '*.yaml' '*.yml' '*.pem' '*.key' > /tmp/secret_hits.txt
+          [ $? -le 1 ] || { echo "❌ 検査を実行できませんでした"; exit 1; }
+          MATCHES=$(grep -v "AIzaSyDS4b-ukVqd1iiMo7DeRIB2tzKwrt-or10" /tmp/secret_hits.txt | cut -d: -f1,2)
           if [ -n "$MATCHES" ]; then
-            echo "❌ Possible credential leak detected:"
+            echo "❌ Possible credential leak detected（ファイル:行）:"
             echo "$MATCHES"
             exit 1
           fi
@@ -119,46 +121,51 @@ jobs:
         # 経緯（2026-09-02）: data.json に Google カレンダー由来の実顧客の氏名・電話・メールが
         # 入ったまま commit され、public リポ＋GitHub Pages 直下配信で 148 日間公開されていた。
         # 上の credential scan は資格情報8パターンしか見ておらず素通りした。
-        # 許可リスト = hooks/pii_allowlist.txt（コメント行と空行は必ず落とす。空行を -f に
-        # 渡すと全行に一致して「合致ゼロ」と誤判定する）。
-        # ★走査対象は git 追跡ファイルのみ（git ls-files）。
+        # 式の一覧 = hooks/pii_patterns.txt／許可リスト = hooks/pii_allowlist.txt（どちらもコメント行と
+        # 空行は必ず落とす。空行を -f に渡すと全行に一致して「合致ゼロ」と誤判定する）。
+        # ★走査対象は git 追跡ファイルのみ（git grep）。
         #   grep -r . だと node_modules の長い数字列が 11 桁の携帯番号として誤検知され、
         #   それを許可リストに足すと本物の番号まで素通りする穴になる（2026-09-02 に実際に踏んだ）。
         #   未追跡・.gitignore 済みのファイルは公開されないので走査しない。
+        # ★ファイル名を変数に並べて grep へ渡さない。日本語名は引用符つきの8進数になり、
+        #   「そんなファイルは無い」という失敗が見えないまま検査を抜けていた（2026-12-23）。
         run: |
           set +e
           ALLOW=hooks/pii_allowlist.txt
           grep -vE '^[[:space:]]*(#|$)' "$ALLOW" > /tmp/pii_allow.txt
-          FILES=$(git ls-files | grep -v 'package-lock.json' | grep -v 'hooks/pii_allowlist.txt')
-          HITS=$(grep -ohE \
-            -e '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' \
-            -e '0[0-9]{1,4}-[0-9]{1,4}-[0-9]{4}' \
-            -e '0[5789]0[0-9]{8}' \
-            $FILES \
-            2>/dev/null | sort -u | grep -vE -f /tmp/pii_allow.txt)
+          grep -vE '^[[:space:]]*(#|$)' hooks/pii_patterns.txt > /tmp/pii_rules.txt
+          [ -s /tmp/pii_rules.txt ] || { echo "❌ hooks/pii_patterns.txt を読めません"; exit 1; }
+          export LC_ALL=C
+          SCOPE=(. ':(exclude)*package-lock.json' ":(exclude)$ALLOW")
+          git grep -ohIE -f /tmp/pii_rules.txt -- "${SCOPE[@]}" > /tmp/pii_raw.txt
+          [ $? -le 1 ] || { echo "❌ 検査を実行できませんでした"; exit 1; }
+          # 固定電話の式は前後の1文字ごと拾うので、両端の記号を落としてから許可リストと比べる
+          HITS=$(sed -E 's/^[^0-9A-Za-z._%+-]+//; s/[^0-9A-Za-z]+$//' /tmp/pii_raw.txt \
+            | sort -u | grep -vE -f /tmp/pii_allow.txt)
           if [ -n "$HITS" ]; then
             echo "❌ 個人情報らしき文字列（hooks/pii_allowlist.txt に無い）が見つかりました。"
             echo "   このリポジトリは public です。値はログに出しません。件数と所在のみ:"
             echo "$HITS" | wc -l | xargs echo "   件数:"
-            for h in $HITS; do
+            while IFS= read -r h; do
               case "$h" in
                 *@*) echo "   メール形式 @${h##*@} を含むファイル:" ;;
                 *)   echo "   電話形式 $(echo "$h" | cut -c1-6)**** を含むファイル:" ;;
               esac
-              grep -rl -F "$h" --exclude-dir=node_modules --exclude-dir=lib \
-                --exclude-dir=.git --exclude=pii_allowlist.txt . 2>/dev/null | sed 's/^/     /'
-            done
+              git -c core.quotePath=false grep -lIF -e "$h" -- "${SCOPE[@]}" | sed 's/^/     /'
+            done <<< "$HITS"
             echo "   → 実在の連絡先なら .env / Secret Manager へ。ダミーなら hooks/pii_allowlist.txt に"
             echo "      理由コメント付きで追加し、コミットに [pii-allow] を付けてください。"
             exit 1
           fi
           echo "✅ No PII patterns detected outside the allowlist"
 
-      - name: SHEET_HEADERS change requires [sheet-schema] commit tag
+      - name: SHEET_HEADERS / PII allowlist change requires commit tags
         # pre-commit hook §5 と同等。SHEET_HEADERS/SYNC_CLEAR_RANGE/SHEET_LAST_COLUMN を
         # 変更しているのに **対象範囲内のいずれかの commit** に [sheet-schema] タグがない場合は fail。
         # 2026-05-13: 「複数 commit を一度に push して中間 commit の違反が素通り」する穴を
         # 塞ぐため、各 commit 個別にタグ存在を確認する形に変更。
+        # 2026-12-23: hooks/pii_allowlist.txt を変えた commit の [pii-allow] も同じ形で見る。
+        # あわせて、ドメインごと許す式の追加はタグがあっても止める（お客様のアドレスが素通りする）。
         run: |
           set +e
           # PR は base..HEAD、push は event.before..HEAD を対象（複数 commit に対応）
@@ -187,8 +194,18 @@ jobs:
             exit 1
           fi
           FAIL_COMMITS=""
+          FAIL_PII=""
+          FAIL_WIDE=""
           for commit in $COMMITS; do
             CHANGED=$(git diff-tree --no-commit-id --name-only -r "$commit" 2>/dev/null)
+            if echo "$CHANGED" | grep -qx 'hooks/pii_allowlist.txt'; then
+              git log -1 --pretty=%B "$commit" | grep -q '\[pii-allow\]' || FAIL_PII="$FAIL_PII $commit"
+              if git show "$commit" --format= -U0 -- hooks/pii_allowlist.txt \
+                  | grep '^+' | grep -vE '^(\+\+\+|\+[[:space:]]*#)' | grep '@' \
+                  | grep -qvE '^\+\^([A-Za-z0-9_%-]|\\[.+])+@([A-Za-z0-9-]|\\\.)+\$$'; then
+                FAIL_WIDE="$FAIL_WIDE $commit"
+              fi
+            fi
             HIT=0
             for f in $SCHEMA_FILES; do
               if echo "$CHANGED" | grep -qE "(^|/)$(basename $f)\$"; then
@@ -213,7 +230,16 @@ jobs:
             echo "   詳細: 00_projects/futami_reservation/CLAUDE.md ★5 ルール"
             exit 1
           fi
-          echo "✅ [sheet-schema] タグ確認OK（複数 commit 対応）"
+          if [ -n "$FAIL_PII$FAIL_WIDE" ]; then
+            for c in $FAIL_PII; do
+              echo "❌ 個人情報の許可リストを変えているのに [pii-allow] タグがない commit: $(git log -1 --oneline $c)"
+            done
+            for c in $FAIL_WIDE; do
+              echo "❌ 許可リストに「1件の完全一致」でないメールの式を足している commit: $(git log -1 --oneline $c)"
+            done
+            exit 1
+          fi
+          echo "✅ [sheet-schema] / [pii-allow] タグ確認OK（複数 commit 対応）"
 
   integration:
     name: Integration Tests (Firestore Emulator)

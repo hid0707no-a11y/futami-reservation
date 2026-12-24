@@ -16,7 +16,10 @@ import {
   addedEntries,
   collectReservationDates,
   judgedDateRange,
+  mergeDateRanges,
+  newlyClosedDateRange,
   reservationHitsClosedSettings,
+  reservationHitsNewlyClosedDay,
   scanRangeForJudgedDates,
   toReservationLike,
 } from '../src/lib/facilityImpact';
@@ -228,6 +231,64 @@ describe('reservationHitsClosedSettings', () => {
     });
     expect(reservationHitsClosedSettings(legacy, new Set(), calWith(['sauna|2026-09-20'])))
       .toBe(true);
+  });
+});
+
+// ─────────────────────────────────────────────
+// 特別営業日の削除・定休曜日の追加（2026-12-23）
+// ─────────────────────────────────────────────
+describe('新しく休みになる日 — 特別営業日の削除と定休曜日の追加', () => {
+  const TODAY = '2027-02-01';
+  const base: BusinessCalendar = {
+    defaultClosedDays: [2], forceOpen: ['2027-02-23'], forceClosed: [], facilityClosed: [],
+  };
+  const change = (over: Partial<BusinessCalendar>, before: Partial<BusinessCalendar> = {}) => {
+    const b = { ...base, ...before };
+    return { before: b, after: { ...b, ...over }, today: TODAY };
+  };
+  const booking = (startDate: string, endDate = startDate) =>
+    toReservationLike('r', { status: 'confirmed', roomIds: ['room_27'], slots: [], startDate, endDate });
+
+  it('特別営業日をやめると、その日の予約が当たる', () => {
+    const c = change({ forceOpen: [] });
+    expect(reservationHitsNewlyClosedDay(booking('2027-02-23'), c)).toBe(true);
+    expect(reservationHitsNewlyClosedDay(booking('2027-02-24'), c)).toBe(false);
+    expect(newlyClosedDateRange(c)).toEqual({ min: '2027-02-23', max: '2027-02-23' });
+  });
+
+  it('定休曜日を足すと、その曜日の予約が当たる（終わりの日が無いので上限なしで読む）', () => {
+    const c = change({ defaultClosedDays: [2, 3] });
+    expect(reservationHitsNewlyClosedDay(booking('2027-02-24'), c)).toBe(true);
+    expect(reservationHitsNewlyClosedDay(booking('2027-02-25'), c)).toBe(false);
+    expect(newlyClosedDateRange(c)).toEqual({ min: TODAY, max: null });
+  });
+
+  it('★その日に帰るだけの宿泊は数えない（泊まる日だけを見る）', () => {
+    const c = change({ forceOpen: [] });
+    expect(reservationHitsNewlyClosedDay(booking('2027-02-22', '2027-02-23'), c)).toBe(false);
+    expect(reservationHitsNewlyClosedDay(booking('2027-02-22', '2027-02-24'), c)).toBe(true);
+  });
+
+  it('過ぎた日・もともと休みの日・特別営業日のままの日は数えない', () => {
+    expect(reservationHitsNewlyClosedDay(booking('2027-01-20'), change({ defaultClosedDays: [2, 3] }))).toBe(false);
+    expect(reservationHitsNewlyClosedDay(booking('2027-02-23'), change({ defaultClosedDays: [2, 3] }))).toBe(false);
+    const closedAnyway = change({ forceOpen: [] }, { forceClosed: ['2027-02-23'] });
+    expect(newlyClosedDateRange(closedAnyway)).toBeNull();
+  });
+
+  it('休みになる日が増えない変更は読まない', () => {
+    expect(newlyClosedDateRange(change({}))).toBeNull();
+    expect(newlyClosedDateRange(change({ defaultClosedDays: [] }))).toBeNull();
+    expect(newlyClosedDateRange(change({ forceOpen: ['2027-02-23', '2027-03-02'] }))).toBeNull();
+  });
+
+  it('mergeDateRanges は広い方を採り、終わりなしは終わりなしのまま', () => {
+    const a = { min: '2027-02-10', max: '2027-02-20' };
+    expect(mergeDateRanges(a, null)).toEqual(a);
+    expect(mergeDateRanges(null, null)).toBeNull();
+    expect(mergeDateRanges(a, { min: '2027-02-01', max: '2027-02-15' }))
+      .toEqual({ min: '2027-02-01', max: '2027-02-20' });
+    expect(mergeDateRanges(a, { min: '2027-02-12', max: null })).toEqual({ min: '2027-02-10', max: null });
   });
 });
 

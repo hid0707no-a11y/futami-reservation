@@ -77,6 +77,11 @@ export function audit(action: string, details: Record<string, any>, req?: Reques
 // ─────────────────────────────────────────────
 export type MailKind = 'confirmation' | 'staff' | 'cancellation';
 
+/** メールサーバの断りの文には宛先がそのまま入ることがある（例: 550 <宛先> unknown）ので伏せる（PII 最小化）。 */
+function maskEmails(text: string): string {
+  return text.replace(/[^\s<>"'(),;:]+@[^\s<>"'(),;:]+/g, '***');
+}
+
 export function logMailFailure(kind: MailKind, meta: Record<string, any>, req?: RequestLike): (e: any) => void {
   return (e: any) => {
     emit({
@@ -84,7 +89,7 @@ export function logMailFailure(kind: MailKind, meta: Record<string, any>, req?: 
       message: `MAIL_FAILURE: ${kind}`,
       audit: true,
       action: `mail.${kind}.failed`,
-      error: String(e?.message || e),
+      error: maskEmails(String(e?.message || e)),
       ...extractRequestMeta(req),
       ...meta,
     });

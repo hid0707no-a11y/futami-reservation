@@ -62,11 +62,22 @@ export async function syncReservationsToSheets(
       valueInputOption: 'RAW',
       requestBody: { values },
     });
-    // 旧データが新データより多い場合の余剰末尾行を消す（新データ行数+1 以降）
-    await sheets.spreadsheets.values.clear({
+    // 旧データが新データより多い場合の余剰末尾行を消す（新データ行数+1 以降）。
+    // 行がちょうど埋まったタブでは「次の行」が表の外になり、clear がエラーで同期ごと止まる。余っている時だけ消す。
+    // 行数が分からない時は消しに行く（黙って飛ばすと、前の晩の古い行が末尾に残るため）。
+    const rowCount = await sheets.spreadsheets.get({
       spreadsheetId: SHEETS_SYNC_ID,
-      range: `${tab}!A${values.length + 1}:${lastCol}`,
-    });
+      fields: 'sheets.properties(title,gridProperties.rowCount)',
+    }).then(
+      ({ data }) => data.sheets?.find(s => s.properties?.title === tab)?.properties?.gridProperties?.rowCount,
+      e => { console.warn(`[sync] ${tab} の行数を取得できず:`, e?.message); return null; },
+    ) ?? Infinity;
+    if (rowCount > values.length) {
+      await sheets.spreadsheets.values.clear({
+        spreadsheetId: SHEETS_SYNC_ID,
+        range: `${tab}!A${values.length + 1}:${lastCol}`,
+      });
+    }
   };
 
   await writeTab('reservations', [SHEET_HEADERS, ...confirmed.map(rowToArray)], SHEET_LAST_COLUMN);

@@ -126,7 +126,25 @@ describe('色レベルのしきい値は従来の月俯瞰と同じ', () => {
   it('4件 → full', () => expect(level(on(4), '2026-08-05')).toBe('full'));
 });
 
+describe('予約一覧の札（部屋の分類だけで決めない）', () => {
+  const cat = Ledger.reservationCategory;
+  it('ふれあいの館とロッジの日帰りは「日帰り」、宿泊はそのまま', () => {
+    expect([cat('day_27_am', 'stay'), cat('lodge_day', 'outdoor')]).toEqual(['day', 'day']);
+    expect([cat('stay_27', 'stay'), cat('lodge_stay', 'outdoor'), cat('camp_stay', 'outdoor')]).toEqual(['stay', 'outdoor', 'outdoor']);
+  });
+  it('サウナ・みどりの広場・研修室は、部屋の分類のまま', () => {
+    expect([cat('sauna_1', 'sauna'), cat('midori_am', 'sport'), cat('day_train_am', 'day')]).toEqual(['sauna', 'sport', 'day']);
+    expect(cat('unknown_plan', 'stay')).toBe('stay');
+  });
+});
+
 describe('壊れた・古いデータで台帳が消えないこと（安全側フォールバック）', () => {
+  it('分類できない予約も「予」と出る（氏名を非表示にしても、色だけの空のマスにならない）', () => {
+    const old: Res = { planId: 'brand_new_plan_2027', startDate: '2026-08-01', endDate: '2026-08-01' };
+    expect(lineTexts([old], '2026-08-01')).toEqual(['予']);
+    expect(lineTexts([old, old, stay('stay_6', '2026-08-01', '2026-08-02')], '2026-08-01')).toEqual(['IN', '予2']);
+  });
+
   it('知らない planId は other＝従来どおり件数として残る', () => {
     expect(role({ planId: 'brand_new_plan_2027', startDate: '2026-08-01', endDate: '2026-08-01' }, '2026-08-01'))
       .toBe('other');
@@ -409,6 +427,11 @@ describe('印刷 — 行の高さの見積もり', () => {
     expect(prefixed).toBeCloseTo(L.cellPad + 4 * L.nameLinePrefixed, 5);
     expect(prefixed).toBeGreaterThan(plain);
   });
+
+  it('停止のある日に予約が入っているマスは「停」の1行ぶん高い', () => {
+    const cell = { marks: 2, names: 1 };
+    expect(rowH([{ ...cell, stop: true }])).toBeCloseTo(rowH([cell]) + L.stopLine, 5);
+  });
 });
 
 describe('印刷 — 紙1枚に合わせる', () => {
@@ -490,6 +513,12 @@ describe('月俯瞰の画面（staff2.html）と ledger.js のつながり', () 
       expect(html).toContain('NisshoLedger.' + fn);
       expect(typeof Ledger[fn]).toBe('function');
     }
+  });
+
+  it('停止のある日も、予約の IN・out・名前を消さずに「停」を足す（紙で今夜の組が分かるように）', () => {
+    expect(html).toContain(`'<span class="cell-stack"><span class="stop-mark">停</span>' + content.label + '</span>'`);
+    expect(html).toContain('printCells.push({ ...content.print, stop: true });');
+    expect(html).toMatch(/\.month-table \.stop-mark \{ font-size: 8\.5px !important/);
   });
 
   it('印刷の表の幅を倍率で割っていない（割ると右端の日付が紙から切れる）', () => {

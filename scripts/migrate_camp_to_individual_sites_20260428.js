@@ -3,8 +3,9 @@
  * 既存キャンプ予約を camp_1〜camp_8 個別区画に移行
  *
  * ⚠️ このスクリプトは 2026-04-28 に1度実行済み（migratedFrom フィールド付与済み）。
- * 履歴として残しているが、再実行は冪等skipで既migration分には影響しない設計。
- * 新規 'camp' 形式の予約は createReservation 側で発生しないので通常再実行不要。
+ * 履歴として残しているだけで、**再実行禁止**（下で必ず止まる）。
+ * 飛ばすのは migratedFrom の付いた予約だけなので、その後に入った普通のキャンプ予約は
+ * すべて対象になり、区画が①から詰め直されて在庫と食い違う。
  *
  * Before: roomIds=['camp'], slots=['camp|YYYY-MM-DD|HH', ...], shared_slots/camp|...
  * After:  roomIds=['camp_N',...], slots=['camp_N|YYYY-MM-DD|HH', ...], slots/camp_N|...
@@ -13,12 +14,16 @@
  *   日付ごとに既存予約を createdAt 昇順でソートし、guestCount分だけ camp_1 から順に割当。
  *   日付ごとに使用済みの camp_N を追跡し、競合しないよう次の番号を採番。
  *
- * 冪等性: data.migratedFrom === 'shared_slots_camp' をスキップ条件として参照。
+ * スキップ条件: data.migratedFrom === 'shared_slots_camp'（冪等ではない。上の注意を参照）。
  *
  * Usage:
  *   node migrate_camp_to_individual_sites_20260428.js          # DRY-RUN
  *   node migrate_camp_to_individual_sites_20260428.js --apply  # 実行
  */
+
+// ★実行済み・再実行禁止。消すと、いまの予約の区画と在庫が食い違う（functions/migrations/README.md）
+console.error('⛔ この移行は実行済みです。再実行すると今の予約の区画が壊れるため、何もせず終了します。');
+process.exit(1);
 
 const admin = require('firebase-admin');
 admin.initializeApp({ projectId: 'futami-yoyaku-492607' });

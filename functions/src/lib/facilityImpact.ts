@@ -12,8 +12,10 @@
 import {
   BusinessCalendar,
   findClosedFacilitySlot,
+  isClosedDay,
   isRealIsoDate,
   parseFacilityClosedEntry,
+  serviceDatesFromRange,
 } from './businessDays';
 
 /** 壊れた startDate/endDate で日付展開が暴走しないための上限。 */
@@ -139,8 +141,8 @@ export function judgedDateRange(
  * 複合インデックスを要求しないよう status は入れず、status の絞り込みはメモリ側で行う。
  */
 export function scanRangeForJudgedDates(
-  range: { min: string; max: string },
-): { from: string; to: string } {
+  range: { min: string; max: string | null },
+): { from: string; to: string | null } {
   return { from: addDaysUtc(range.min, -RESERVATION_LOOKBACK_DAYS), to: range.max };
 }
 
@@ -170,6 +172,72 @@ export function reservationHitsClosedSettings(
     for (const d of dates) probeKeys.push(`${roomId}|${d}`);
   }
   return findClosedFacilitySlot(probeKeys, probeCal) !== null;
+}
+
+// ─────────────────────────────────────────────
+// 定休曜日の追加・特別営業日(forceOpen)の削除で「新しく休みになる日」
+// ─────────────────────────────────────────────
+//
+// 上の判定は「追加された臨時休業日・施設停止」しか見ないので、特別営業日の削除と定休曜日の追加は
+// 常に0件になり、2026-09-24 と同じ取り残しが無警告で起きた。変更の前後を isClosedDay で比べて拾う。
+
+/** 営業カレンダーの変更前・変更後と、判定の起点になる今日（JST）。 */
+export interface CalendarChange {
+  before: BusinessCalendar;
+  after: BusinessCalendar;
+  today: string;
+}
+
+/** 変更前は営業・変更後は休業になる日か（過ぎた日は数えない）。 */
+export function becomesClosed(date: string, change: CalendarChange): boolean {
+  return date >= change.today
+    && !isClosedDay(date, change.before)
+    && isClosedDay(date, change.after);
+}
+
+/**
+ * 予約のサービス提供日が、新しく休みになる日にかかるか。
+ * ★占有日（チェックアウト日を含む collectReservationDates）で見ないこと＝定休日の朝に帰るだけの
+ *   宿泊まで毎回警告になり、確認が読まれなくなる。
+ */
+export function reservationHitsNewlyClosedDay(
+  reservation: ReservationLike,
+  change: CalendarChange,
+): boolean {
+  return serviceDatesFromRange(reservation.startDate, reservation.endDate)
+    .some(d => becomesClosed(d, change));
+}
+
+/**
+ * 新しく休みになる日の範囲。max が null なら終わりが無い（定休曜日の追加）。
+ * 新しく休みになる日が無ければ null（＝読まない）。
+ */
+export function newlyClosedDateRange(
+  change: CalendarChange,
+): { min: string; max: string | null } | null {
+  const { before, after, today } = change;
+  if (after.defaultClosedDays.some(d => !before.defaultClosedDays.includes(d))) {
+    return { min: today, max: null };
+  }
+  const candidates = [
+    ...before.forceOpen.filter(d => !after.forceOpen.includes(d)),
+    ...addedEntries(after.forceClosed, before.forceClosed),
+  ].filter(d => becomesClosed(d, change)).sort();
+  if (candidates.length === 0) return null;
+  return { min: candidates[0], max: candidates[candidates.length - 1] };
+}
+
+/** 2つの範囲を包む範囲。どちらも無ければ null。max の null は「終わりなし」。 */
+export function mergeDateRanges(
+  a: { min: string; max: string | null } | null,
+  b: { min: string; max: string | null } | null,
+): { min: string; max: string | null } | null {
+  if (!a) return b;
+  if (!b) return a;
+  return {
+    min: a.min < b.min ? a.min : b.min,
+    max: a.max === null || b.max === null ? null : (a.max > b.max ? a.max : b.max),
+  };
 }
 
 /** 職員画面に返す形へ整形する。 */

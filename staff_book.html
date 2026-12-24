@@ -17,7 +17,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://www.gstatic.com https://apis.google.com; style-src 'self' 'unsafe-inline'; connect-src 'self' https://asia-northeast1-futami-yoyaku-492607.cloudfunctions.net https://*.googleapis.com https://*.firebaseapp.com; img-src 'self' data:; font-src 'self'; frame-src 'self' https://*.firebaseapp.com;">
 <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-auth-compat.js"></script>
-<script src="assets/js/auth-bootstrap.js?v=20260825" data-load-fn="initStaffBook"></script>
+<script src="assets/js/auth-bootstrap.js?v=20261223" data-load-fn="initStaffBook"></script>
 <style>
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; font-family: -apple-system, BlinkMacSystemFont, "Hiragino Kaku Gothic ProN", "Yu Gothic", Meiryo, sans-serif; color: #111827; background: #f3f4f6; }
@@ -65,6 +65,13 @@ function showBookMessage(text) {
   el.style.display = 'block';
 }
 
+// listReservations の updatedAt を、そのままの形で返す。無い・形が違う古い予約は null（照合しない）。
+function updatedAtOf(r) {
+  var u = r.updatedAt;
+  return u && Number.isInteger(u._seconds) && Number.isInteger(u._nanoseconds)
+    ? { _seconds: u._seconds, _nanoseconds: u._nanoseconds } : null;
+}
+
 function fitFrame() {
   var frame = document.getElementById('bookFrame');
   var top = frame.getBoundingClientRect().top;
@@ -73,7 +80,11 @@ function fitFrame() {
 window.addEventListener('resize', fitFrame);
 
 // auth-bootstrap.js がログイン確認のあとに呼ぶ（data-load-fn）。
+// ★ログインが切れて入り直した時にも呼ばれる。予約画面を開き直すと入力中の内容が消えるので、
+//   もう開いていれば何もしない。
 async function initStaffBook() {
+  if (document.getElementById('bookFrame').getAttribute('src')) return;
+  document.getElementById('bookMessage').style.display = 'none';
   var m = location.search.match(/[?&]change=([A-Za-z0-9_-]{1,100})(&|$)/);
   var changeId = m ? m[1] : null;
   if (location.search.indexOf('change=') >= 0 && !changeId) {
@@ -83,7 +94,7 @@ async function initStaffBook() {
   if (changeId) {
     document.getElementById('bookTitle').textContent = '✏️ 予約の変更（職員）';
     try {
-      var res = await fetch(API_BASE + '/listReservations?t=' + Date.now(), { headers: await getAuthHeader() });
+      var res = await staffFetch('/listReservations?t=' + Date.now());
       if (!res.ok) throw new Error('listReservations ' + res.status);
       var data = await res.json();
       var list = (data && Array.isArray(data.reservations)) ? data.reservations : [];
@@ -97,6 +108,8 @@ async function initStaffBook() {
         return;
       }
       var c = r.customer || {};
+      // 予約画面（お客様・職員モード）で入れた予約か。職員画面の予約追加は、市民／市外の欄が無く、人数も合計しか聞かない。
+      var viaForm = r.createdBy !== 'staff' || r.enteredVia === 'public_form';
       __futamiStaffChange = {
         id: r.id,
         displayId: r.displayId || ('F-' + String(r.id).substring(0, 6).toUpperCase()),
@@ -108,19 +121,34 @@ async function initStaffBook() {
           zip: c.zip || '', address1: c.address1 || '', address2: c.address2 || '',
           isMember: c.isMember === true,
         },
-        // 市民／市外を実際に選んで入れた予約か（お客様の画面・職員モード）。職員画面の予約追加は
-        // 区分の入力欄が無く false 固定＝未確認なので、引き継がずに画面で選んでもらう。
-        residentKnown: typeof c.isMember === 'boolean' && (r.createdBy !== 'staff' || r.enteredVia === 'public_form'),
+        // 市民／市外を実際に選んで入れた予約か。職員画面の予約追加は false 固定＝未確認なので、
+        // 引き継がずに画面で選んでもらう。
+        residentKnown: typeof c.isMember === 'boolean' && viaForm,
         note: r.note || '',
         saunaVisit: r.saunaVisit || '',
+        // この内容を読んだ時点の版。予約画面が変更の送信に載せ、サーバが今の予約と比べる
+        // ＝開いている間に別の画面で直したお客様情報を、古い控えで上書きしない。
+        baseUpdatedAt: updatedAtOf(r),
+        // 人数・オプション。予約画面が、元と同じ種類のプランを選んだ時だけ初期値に使う（2026-12-23）。
+        guests: r.guests || null,
+        // 人数の内訳を聞いた予約か。false なら全員が adult に入っている＝予約画面が
+        // 「小学生がいないか確かめて」と出す（文は availability.js の staffChangeNotes）。
+        guestsDetailed: viaForm,
+        // 職員画面の予約追加で入れたサウナは guestCount が無く、聞いた人数は guests.adult にある。
+        guestCount: typeof r.guestCount === 'number' ? r.guestCount
+          : (!viaForm && r.guests && r.guests.adult) || null,
+        saunaOptions: (r.pricing && r.pricing.saunaOptions) || null,
+        sportGuestEstimate: (r.pricing && r.pricing.sportGuestEstimate) || null,
       };
     } catch (e) {
       console.error('[staff_book] load failed', e);
+      if (isLoginExpired(e)) return; // ログイン画面が出ている。入り直すともう一度ここが呼ばれる
       showBookMessage('予約の読み込みに失敗しました。通信環境を確認して、この画面を開き直してください。');
       return;
     }
   }
   var frame = document.getElementById('bookFrame');
+  if (frame.getAttribute('src')) return; // 読み込みの間に、もう一方の呼び出しが開いている（ログイン直後は2回呼ばれうる）
   frame.src = 'index.html?staff=1';
   fitFrame();
 }

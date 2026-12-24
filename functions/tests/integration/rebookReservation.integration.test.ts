@@ -34,7 +34,8 @@ jest.mock('../../src/lib/mail', () => ({
 }));
 
 import * as admin from 'firebase-admin';
-import { cancelReservation } from '../../src/handlers/reservation';
+import { clearFirestore } from './helpers/clearFirestore';
+import { cancelReservation, updateReservation } from '../../src/handlers/reservation';
 import { createReservation } from '../../src/handlers/createReservation';
 import { rebookReservation } from '../../src/handlers/rebookReservation';
 
@@ -64,12 +65,7 @@ function invoke(handler: any, req: any): Promise<{ statusCode: number; body: any
   });
 }
 
-async function clearDb() {
-  await fetch(
-    'http://127.0.0.1:8080/emulator/v1/projects/futami-yoyaku-492607/databases/(default)/documents',
-    { method: 'DELETE' }
-  ).catch(() => { /* noop */ });
-}
+const clearDb = () => clearFirestore(db);
 
 beforeEach(async () => {
   await clearDb();
@@ -505,5 +501,203 @@ describe('職員モードで入れた・入れ替えた予約のキャンセル�
     const id = r.body.internalId;
     expect((await rebook(id, dayRoom(THU))).statusCode).toBe(200);
     expect('enteredVia' in (await getRes(id))).toBe(false);
+  });
+});
+
+// ============================================================================
+// 2026-12-23 コードレビュー
+// ============================================================================
+const ADDRESSED = { ...CUSTOMER, zip: '799-3201', address1: '愛媛県伊予市双海町', address2: '1-1' };
+const lodgeDayB = (room: string, date: string, hours: number[], over: any = {}) => ({
+  planId: 'lodge_day', roomIds: [room], inventoryVersion: 2, slots: fixed(room, date, hours),
+  startDate: date, endDate: date, nights: 0, customer: CUSTOMER, ...over,
+});
+const lodgeStayB = (room: string, start: string, nights: number) => ({
+  planId: 'lodge_stay', roomIds: [room], nights, slots: overnight([room], start, nights, STAY_HOURS),
+  startDate: start, endDate: addDays(start, nights), customer: ADDRESSED,
+});
+const stay27 = (start: string, over: any = {}) => ({
+  planId: 'stay_27', roomIds: ['room_27'], nights: 1, slots: overnight(['room_27'], start, 1, STAY_HOURS),
+  startDate: start, endDate: addDays(start, 1), customer: ADDRESSED, ...over,
+});
+const rebookLog = async (id: string) =>
+  (await db.collection('reservations').doc(id).collection('audit_log').get()).docs.map(d => d.data() as any)[0];
+
+describe('rebookReservation — ロッジの連泊の中日（新規予約と同じ判定）', () => {
+  it('★中日に13時だけの日帰りがある部屋へ、2泊を動かすと 409', async () => {
+    await createWeb(lodgeDayB('lodge_a', THU, [13]));
+    const a = await createWeb(lodgeStayB('lodge_b', WED, 2));
+    const r = await rebook(a.id, lodgeStayB('lodge_a', WED, 2));
+    expect(r.statusCode).toBe(409);
+    expect(r.body.conflicts).toEqual(['lodge_a|' + THU + '|13']);
+    expect((await getRes(a.id)).roomIds).toEqual(['lodge_b']);
+  });
+
+  it('日帰りを他人の連泊の中日へ動かすと 409・入れ替わり日へなら成立する', async () => {
+    await createWeb(lodgeStayB('lodge_a', WED, 2));   // 中日＝木曜・金曜の朝に発つ
+    await createWeb(lodgeStayB('lodge_a', FRI, 1));   // 金曜の夕に別の客が来る
+    const a = await createWeb(lodgeDayB('lodge_b', WED, [11]));
+    expect((await rebook(a.id, lodgeDayB('lodge_a', THU, [11]))).statusCode).toBe(409);
+    expect((await rebook(a.id, lodgeDayB('lodge_a', FRI, [11]))).statusCode).toBe(200);
+  });
+});
+
+describe('rebookReservation — 人数・お客様情報・履歴・金額', () => {
+  it('★人数の入力欄が無いプラン（ロッジ日帰り）は、時間だけ変えても元の人数が残る', async () => {
+    const a = await createWeb(lodgeDayB('lodge_a', WED, [10], { guests: { adult: 5, elementary: 0, child: 0 } }));
+    // 画面は入力欄が無いプランでも既定値の1名を必ず送ってくる
+    const r = await rebook(a.id, lodgeDayB('lodge_a', WED, [14], {
+      guests: { adult: 1, elementary: 0, child: 0 }, viaPublicForm: true,
+    }));
+    expect(r.statusCode).toBe(200);
+    expect((await getRes(a.id)).guests).toEqual({ adult: 5, elementary: 0, child: 0 });
+  });
+
+  it('宿泊は画面で入れた人数が入る／元の人数が無ければ画面の値', async () => {
+    const a = await createWeb(stay27(WED, { guests: { adult: 4, elementary: 0, child: 0 } }));
+    await rebook(a.id, stay27(THU, { guests: { adult: 2, elementary: 1, child: 0 }, viaPublicForm: true }));
+    expect((await getRes(a.id)).guests).toEqual({ adult: 2, elementary: 1, child: 0 });
+
+    const b = await createWeb(lodgeDayB('lodge_a', WED, [10]));
+    await rebook(b.id, lodgeDayB('lodge_a', WED, [11], { guests: { adult: 1, elementary: 0, child: 0 } }));
+    expect((await getRes(b.id)).guests).toEqual({ adult: 1, elementary: 0, child: 0 });
+  });
+
+  it('★変更履歴に、人数・お客様情報・備考・金額の前と後が残る（無い値は null）', async () => {
+    const a = await createWeb(stay27(WED, { guests: { adult: 4, elementary: 0, child: 0 }, note: '前の備考' }));
+    const r = await rebook(a.id, stay27(WED, {
+      guests: { adult: 2, elementary: 0, child: 0 }, viaPublicForm: true, note: '',
+      customer: { ...ADDRESSED, phone: '090-3333-4444' },
+    }));
+    expect(r.statusCode).toBe(200);
+    const log = await rebookLog(a.id);
+    expect(log.before).toMatchObject({
+      guests: { adult: 4 }, customer: { phone: '090-1111-2222' }, note: '前の備考', guestCount: null, saunaVisit: null,
+    });
+    expect(log.after).toMatchObject({
+      guests: { adult: 2 }, customer: { phone: '090-3333-4444' }, note: null, guestCount: null, saunaVisit: null,
+    });
+    expect(log.before.pricingTotal).toBeGreaterThan(log.after.pricingTotal);
+    expect(log.after.pricingTotal).toBe((await getRes(a.id)).pricing.total);
+    expect(r.body.total).toBe(log.after.pricingTotal);
+  });
+
+  it('customer は決まった項目だけ保存し、Cloud Logging には氏名・電話を流さない', async () => {
+    const a = await createWeb(saunaA(WED));
+    const lines: string[] = [];
+    const spy = jest.spyOn(console, 'log').mockImplementation((...args: any[]) => { lines.push(args.map(String).join(' ')); });
+    const r = await rebook(a.id, saunaC(THU, { customer: { ...CUSTOMER, evil: 'x', isMember: false } }));
+    spy.mockRestore();
+    expect(r.statusCode).toBe(200);
+    expect(r.body.total).toBeNull(); // 区分の分からない入力では料金を計算しない
+    expect((await getRes(a.id)).customer).toEqual({ ...CUSTOMER, isMember: false });
+    expect(lines.join('\n')).toContain('reservation.rebook');
+    expect(lines.join('\n')).not.toContain(CUSTOMER.name);
+    expect(lines.join('\n')).not.toContain(CUSTOMER.phone);
+  });
+
+  it('申告額とサーバ計算が食い違えば、新規予約と同じ pricing.mismatch のログが1件出る', async () => {
+    const a = await createWeb(saunaA(WED));
+    const spy = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const r = await rebook(a.id, saunaC(THU, { viaPublicForm: true, pricing: { total: 9999 } }));
+    const logs = spy.mock.calls.map(c => String(c[0])).filter(l => l.includes('pricing.mismatch'));
+    spy.mockRestore();
+    expect(logs).toHaveLength(1);
+    expect(JSON.parse(logs[0])).toMatchObject({ severity: 'WARNING', claimedTotal: 9999, computedTotal: r.body.total });
+    expect((await getRes(a.id)).pricingMismatch.claimedTotal).toBe(9999);
+  });
+});
+
+// 変更画面を開いている間に直したお客様情報が、入れ替えの確定で古い値に戻っていた。
+// 戻った先が訂正前のメールアドレスだと、キャンセルメールが別の人に届く。
+describe('rebookReservation — 開いた後に変わった予約は上書きしない（baseUpdatedAt）', () => {
+  /** 画面が持つ控え＝listReservations の応答（JSON）の updatedAt そのまま。 */
+  const openedAt = async (id: string) => JSON.parse(JSON.stringify((await getRes(id)).updatedAt));
+  const fixEmail = (id: string) =>
+    invoke(updateReservation, post({ id, customer: { email: 'right@test.example' } }));
+
+  it('★開いた後にメールを直していたら 400 reservation_changed。予約も枠も履歴も変わらない', async () => {
+    const a = await createWeb(saunaA(WED));
+    const baseUpdatedAt = await openedAt(a.id);
+    expect((await fixEmail(a.id)).statusCode).toBe(200);
+    const before = await getRes(a.id);
+
+    const r = await rebook(a.id, saunaC(THU, { baseUpdatedAt }));
+    expect(r.statusCode).toBe(400);
+    expect(r.body).toEqual({ error: 'reservation_changed' });
+    expect(await getRes(a.id)).toEqual(before);
+    expect(before.customer.email).toBe('right@test.example');
+    expect(await slotOwners('slots')).toEqual(ownedBy(fixed('sauna', WED, [10, 11]), a.id));
+    const logs = await db.collection('reservations').doc(a.id).collection('audit_log').get();
+    expect(logs.docs.map(d => d.data().action)).toEqual(['update']);
+  });
+
+  it('開き直した控えなら 200。続けてもう一度変える時は、また新しい控えが要る', async () => {
+    const a = await createWeb(saunaA(WED));
+    await fixEmail(a.id);
+    const baseUpdatedAt = await openedAt(a.id);
+    expect((await rebook(a.id, saunaC(THU, { baseUpdatedAt }))).statusCode).toBe(200);
+    expect((await getRes(a.id)).baseUpdatedAt).toBeUndefined(); // 照合用の項目は保存しない
+    expect((await rebook(a.id, saunaA(FRI, { baseUpdatedAt }))).body.error).toBe('reservation_changed');
+    expect((await rebook(a.id, saunaA(FRI, { baseUpdatedAt: await openedAt(a.id) }))).statusCode).toBe(200);
+  });
+
+  // 保存の返事だけが届かなかった時。1回目の内容は保存されているので、2回目は何も変えない。
+  it('同じ変更を同じ控えで送り直すと 400。1回目の内容と履歴がそのまま残る', async () => {
+    const a = await createWeb(saunaA(WED));
+    const body = saunaC(THU, { baseUpdatedAt: await openedAt(a.id) });
+    expect((await rebook(a.id, body)).statusCode).toBe(200);
+    const saved = await getRes(a.id);
+    const again = await rebook(a.id, body);
+    expect(again.statusCode).toBe(400);
+    expect(again.body).toEqual({ error: 'reservation_changed' });
+    expect(await getRes(a.id)).toEqual(saved);
+    expect((await db.collection('reservations').doc(a.id).collection('audit_log').get()).size).toBe(1);
+  });
+
+  it.each([['項目なし', undefined], ['null', null]])('古い画面（%s）は従来どおり 200', async (_n, baseUpdatedAt) => {
+    const a = await createWeb(saunaA(WED));
+    await fixEmail(a.id);
+    expect((await rebook(a.id, saunaC(THU, { baseUpdatedAt }))).statusCode).toBe(200);
+  });
+
+  it.each([['空のオブジェクト', {}], ['文字列', '2027-01-01']])('形のおかしい控え（%s）は上書きしない側に倒す', async (_n, baseUpdatedAt) => {
+    const a = await createWeb(saunaA(WED));
+    expect((await rebook(a.id, saunaC(THU, { baseUpdatedAt }))).body.error).toBe('reservation_changed');
+    await db.collection('reservations').doc(a.id).update({ updatedAt: admin.firestore.FieldValue.delete() });
+    expect((await rebook(a.id, saunaC(THU, { baseUpdatedAt }))).body.error).toBe('reservation_changed');
+  });
+
+  it('取り消された予約は、控えが古くても従来どおり invalid_status', async () => {
+    const a = await createWeb(saunaA(WED));
+    const baseUpdatedAt = await openedAt(a.id);
+    await invoke(cancelReservation, post({ id: a.id }));
+    expect((await rebook(a.id, saunaC(THU, { baseUpdatedAt }))).body.error).toBe('invalid_status');
+  });
+});
+
+describe('rebookReservation — 止める場面（2026-12-23 追加）', () => {
+  it('枠の記録（slots）が無い予約は 400。元の枠はそのまま', async () => {
+    const a = await createWeb(saunaA(WED));
+    await db.collection('reservations').doc(a.id).update({ slots: admin.firestore.FieldValue.delete() });
+    const r = await rebook(a.id, saunaA(THU));
+    expect(r.statusCode).toBe(400);
+    expect(r.body.error).toBe('rebook_not_supported');
+    expect(await slotOwners('slots')).toEqual(ownedBy(fixed('sauna', WED, [10, 11]), a.id));
+  });
+
+  it.each([
+    ['1名', { guestCount: 1 }], ['9名', { guestCount: 9 }], ['小数', { guestCount: 8.5 }], ['文字列', { guestCount: '4' }],
+    ['未指定で adult が9', { guestCount: undefined, guests: { adult: 9, elementary: 0, child: 0 } }],
+  ])('ふたみの日サウナの人数は2〜8名：%s は 400・何も変わらない', async (_n, over) => {
+    await db.doc('config/special_days').set({ sauna_capacity_days: [THU] });
+    const a = await createWeb(saunaA(WED));
+    const r = await rebook(a.id, {
+      planId: 'plan_sauna_futami', roomIds: ['sauna_share'], slots: fixed('sauna_share', THU, [17, 18, 19]),
+      startDate: THU, endDate: THU, nights: 0, customer: CUSTOMER, ...over,
+    });
+    expect(r.statusCode).toBe(400);
+    expect(r.body.error).toBe('invalid_guest_count');
+    expect(await slotOwners('slots')).toEqual(ownedBy(fixed('sauna', WED, [10, 11]), a.id));
   });
 });

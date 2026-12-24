@@ -81,13 +81,13 @@ export const SHEET_LAST_COLUMN = 'AA';
 // ─────────────────────────────────────────────
 // Firestore トランザクションの書込み上限
 // ─────────────────────────────────────────────
-// 1トランザクション = 500 writes。予約は「slot 群 ＋ 予約doc」を1トランザクションで書き、
-// キャンセルも「全slotの削除 ＋ 予約doc の更新」を1トランザクションで行う。
-// よって 1件の予約が持てる slot は 499 まで（＝キャンセルできる上限でもある）。
+// 1トランザクション = 500 writes。予約は「slot 群 ＋ 予約doc ＋ 冪等キー」を1トランザクションで書き、
+// キャンセルも「全slotの削除 ＋ 予約doc の更新 ＋ audit_log」を1トランザクションで行う。
+// よって 1件の予約が持てる slot は 498 まで（＝キャンセルできる上限でもある）。
 // ★この数字を index.html の getMaxNights()（transactionCap）も持っている＝ビルドが無く import
 //   できないため。変える時は両方。突合は functions/tests/reservationPlans.test.ts。
 export const FIRESTORE_TX_WRITE_LIMIT = 500;
-export const MAX_SLOTS_PER_RESERVATION = FIRESTORE_TX_WRITE_LIMIT - 1;
+export const MAX_SLOTS_PER_RESERVATION = FIRESTORE_TX_WRITE_LIMIT - 2;
 
 // ─────────────────────────────────────────────
 // 祝日テーブル（平日割のサーバ側自律判定に使用）

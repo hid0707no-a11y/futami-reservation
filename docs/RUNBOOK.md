@@ -43,6 +43,12 @@ firebase functions:delete dailySyncToSheets --region asia-northeast1
 firebase deploy --only functions:dailySyncToSheets
 ```
 
+### 「functions/.env に必須の行がありません」で deploy が止まった時
+`firebase.json` の predeploy（`scripts/check_functions_env.js`）が、`functions/.env` に必須の行が揃っているかを見ている（値は表示しない）。
+行が欠けたまま deploy すると、本番に入っている設定が消えて、サウナ担当への通知やスプシ同期が静かに止まる。
+**検査を外さず**、いつもデプロイしている端末の `.env` から欠けている行を移す。
+deploy 後は今までどおり `gcloud run services describe createreservation --format="value(spec.template.spec.containers[0].env[].name)"` で名前が残っているかも見る（関数を1つだけ指定した deploy では、関数ごとに設定がずれることがある）。
+
 ### 2-C: deploy が壊れている場合の旧コードへの強制復帰
 ```bash
 git checkout <known-good-commit> -- functions/src/
@@ -75,13 +81,26 @@ firebase functions:log --only dailySyncToSheets --lines 50
 ```
 
 ### 復旧
-```bash
-# 手動同期トリガー（staff画面の同期ボタン or 直接API呼出）
-# 但し triggerSyncToSheets は requireStaffAuth で守られているため、
-# staff画面にログインしてからシークレットで叩く
+職員画面に同期ボタンは**無い**（2026-12-23 まで「ある」と書いていたのは誤り）。次のどちらかで動かす。
 
-# それでもダメなら旧コードに戻して再 deploy（§2-A）
+**A. 職員画面から動かす**（Google Cloud の権限が無くてもできる）
+1. PC の Chrome で `staff.html` を開いてログインする
+2. 開発者ツール（Mac は `⌘+Option+J`／Windows は `Ctrl+Shift+J`）の Console に貼って Enter
+   ```js
+   fetch(API_BASE + '/triggerSyncToSheets', { method: 'POST', headers: await getAuthHeader() })
+     .then(r => r.json()).then(console.log)
+   ```
+3. `{ok: true, synced: 件数, cancelled: 件数}` が出れば完了。スプシの `meta` タブの「最終同期時刻」が今（UTC 表記＝日本時間より9時間前）になっているか見る
+   - `401` / `403` … ログインし直す・職員権限を確かめる（§5） ／ `429` … 1分待つ（1分に5回まで）
+   - `sync_failed` … `detail` が原因。スプシの共有設定・`SHEETS_SYNC_ID` を確かめる
+
+**B. 朝3時の定時処理を今すぐ動かす**（Google Cloud の権限がある端末）
+```bash
+gcloud scheduler jobs list --location=asia-northeast1 --project=futami-yoyaku-492607   # dailySyncToSheets の付くジョブ名を確かめる
+gcloud scheduler jobs run <上で確かめたジョブ名> --location=asia-northeast1 --project=futami-yoyaku-492607
 ```
+
+それでもだめなら旧コードに戻して再 deploy（§2-A）。
 
 ### Z列退避（5/13 deploy 起因の特殊ケース）
 2026-05-13 に SHEET_HEADERS の Z列を「予約番号」で上書きする変更を入れた。
@@ -247,7 +266,10 @@ TTL Policy を**初めて**有効化すると、過去に書き込まれたド�
 **再発防止の要点**：
 - このリポジトリは **public**。commit した瞬間に Pages で公開される。予約・顧客データを含む JSON/CSV を置かない。
 - 在庫の正本は `/availability` API のみ。静的なフォールバックを復活させない。
-- 許可リストへの追加は理由コメント必須・コミットに `[pii-allow]` タグ。**ハイフン無し11桁は載せない**（node_modules 等の長い数字列を誤検知して本物を素通りさせる穴になるため、走査対象は `git ls-files` に限定している）。
+- 許可リストへの追加は理由コメント必須・コミットに `[pii-allow]` タグ（2026-12-23〜 フックと CI が確かめる）。**メールは `^名前@ドメイン$` の1件ずつ**。`@gmail\.com` のようなドメインごとの許可は、お客様のアドレスが全部素通りするので止まる。**ハイフン無し11桁は載せない**（node_modules 等の長い数字列を誤検知して本物を素通りさせる穴になるため、走査対象は `git ls-files` に限定している）。
+
+- 検査の式は `hooks/secret_patterns.txt`（秘密）と `hooks/pii_patterns.txt`（メール・電話）の1か所ずつ。フックと CI の両方がここを読む。効いているかは `functions/tests/hooks.test.ts` が毎回フックを実走させて確かめる。
+- 検査できない物：氏名だけの一覧、Excel（.xlsx）・PDF・画像の中身、UTF-16 の CSV。**これらは人が見て止める**。
 
 ## 13. 既知の残余リスク（2026-07-19 セキュリティバッチ後）
 

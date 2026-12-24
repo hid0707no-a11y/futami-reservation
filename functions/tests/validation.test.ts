@@ -1,7 +1,9 @@
 // 予約入力バリデーションのユニットテスト
 // 2026-05-05 新設（/gfu Phase A-2）
 
-import { validateReservationBody, validateUpdateFields, isCustomerEmailRequired } from '../src/lib/validation';
+import {
+  validateReservationBody, validateUpdateFields, isCustomerEmailRequired, sanitizeCustomer,
+} from '../src/lib/validation';
 
 const VALID_ROOMS = new Set([
   'room_27', 'room_6_1', 'court_1', 'court_2', 'midori', 'sauna', 'camp_1', 'camp_2', 'lodge_a',
@@ -300,9 +302,11 @@ describe('validateReservationBody — 実在日・過去日・書込み上限', 
       .toEqual({ ok: false, error: 'booking_in_past' });
   });
 
-  it('slot 500件は予約doc込みでtransaction上限を超えるため拒否', () => {
-    const slots = Array.from({ length: 500 }, (_, i) => 'room_27|2026-05-10|' + i);
-    expect(validateReservationBody({ ...baseValid(), slots }, { validRoomIds: VALID_ROOMS, now: FIXED_NOW }))
+  it('slot は498件まで（予約doc＋冪等キーと合わせて500 writes）。499件は拒否', () => {
+    const slots = (n: number) => Array.from({ length: n }, (_, i) => 'room_27|2026-05-10|' + i);
+    const opts = { validRoomIds: VALID_ROOMS, now: FIXED_NOW };
+    expect(validateReservationBody({ ...baseValid(), slots: slots(498) }, opts)).toEqual({ ok: true });
+    expect(validateReservationBody({ ...baseValid(), slots: slots(499) }, opts))
       .toEqual({ ok: false, error: 'invalid_slots' });
   });
 });
@@ -450,9 +454,9 @@ describe('validateReservationBody — pricing サニティ（#17）', () => {
 // #2 部分更新フィールド検証
 describe('validateUpdateFields（#2）', () => {
   it('正：status / note / customer / payment を検証して updates に格納', () => {
-    const r = validateUpdateFields({ status: 'checked_in', note: 'メモ', customer: { name: '新名' }, payment: { status: 'paid' } });
+    const r = validateUpdateFields({ status: 'confirmed', note: 'メモ', customer: { name: '新名' }, payment: { status: 'paid' } });
     expect(r.ok).toBe(true);
-    expect(r.updates).toEqual({ status: 'checked_in', note: 'メモ', customer: { name: '新名' }, payment: { status: 'paid' } });
+    expect(r.updates).toEqual({ status: 'confirmed', note: 'メモ', customer: { name: '新名' }, payment: { status: 'paid' } });
   });
   it('正：note=null（クリア）も許容', () => {
     const r = validateUpdateFields({ note: null });
@@ -471,8 +475,12 @@ describe('validateUpdateFields（#2）', () => {
   it('拒否：customer.name 51文字', () => {
     expect(validateUpdateFields({ customer: { name: 'x'.repeat(51) } })).toEqual({ ok: false, error: 'invalid_customer_name' });
   });
-  it('拒否：status が30文字超', () => {
-    expect(validateUpdateFields({ status: 'x'.repeat(31) })).toEqual({ ok: false, error: 'invalid_status' });
+  it.each(['confirmed ', 'Confirmed', 'checked_in', '', 'x'.repeat(31), null, 1, ['confirmed']])(
+    '★拒否：決まっていない status（%j）。保存すると枠は埋まったまま一覧から消える', status => {
+      expect(validateUpdateFields({ status })).toEqual({ ok: false, error: 'invalid_status' });
+    });
+  it('正：cancelled は通す（取り消し専用の窓口への案内は updateReservation 側が返す）', () => {
+    expect(validateUpdateFields({ status: 'cancelled' })).toEqual({ ok: true, updates: { status: 'cancelled' } });
   });
 
   // 2026-08-25 要望⑧（職員の予約修正）で日常的に叩く経路になるため、
@@ -540,5 +548,82 @@ describe('isCustomerEmailRequired — サウナはメール必須・職員入力
     expect(isCustomerEmailRequired({ planId: 'day_27_pm', roomIds: ['room_27'] }, 'web')).toBe(false);
     expect(isCustomerEmailRequired({ planId: 'tennis_full', roomIds: ['court_1'] }, 'web')).toBe(false);
     expect(isCustomerEmailRequired({ planId: 'camp_stay', roomIds: ['camp_1'] }, 'web')).toBe(false);
+  });
+});
+
+// ─────────────────────────────────────────
+// 2026-12-23 レビュー：保存する項目の許可リスト・1行欄の改行・空白だけの必須欄・受付期間の境目
+// ─────────────────────────────────────────
+describe('sanitizeCustomer — 保存してよい項目だけに詰め替える（★4）', () => {
+  it('今の画面が送る中身はそのまま残る（空文字・isMember:false も）', () => {
+    const fromScreen = {
+      name: '山田 太郎', kana: 'ヤマダ タロウ', phone: '090-0000-0000', email: '',
+      zip: '799-3201', address1: '愛媛県伊予市双海町', address2: '', isMember: false,
+    };
+    expect(sanitizeCustomer(fromScreen)).toEqual(fromScreen);
+  });
+
+  it('知らない項目・文字列でない値・真偽値でない isMember は捨てる（undefined も作らない）', () => {
+    const clean = sanitizeCustomer({
+      name: '山田', phone: '090-0000-0000', kana: null, email: undefined,
+      blob: 'x'.repeat(1000), nested: { a: 1 }, isMember: 'yes',
+    });
+    expect(clean).toEqual({ name: '山田', phone: '090-0000-0000' });
+    expect(Object.keys(clean)).toEqual(['name', 'phone']);
+  });
+});
+
+describe('1行の入力欄：改行と空白だけを弾く（新規・更新で同じ規則）', () => {
+  const opts = { validRoomIds: VALID_ROOMS, now: FIXED_NOW };
+  const FAKE_NOTICE = '双海町\n━━━━━━\n【お支払いのお願い】';
+
+  it.each([
+    ['address1', FAKE_NOTICE], ['address2', FAKE_NOTICE], ['zip', '799\n3201'], ['phone', '090\n0000'],
+  ])('%s の改行を拒否', (key, value) => {
+    const body = { ...baseValid(), customer: { ...baseValid().customer, [key]: value } };
+    const error = { ok: false, error: `invalid_customer_${key}` };
+    expect(validateReservationBody(body, opts)).toEqual(error);
+    expect(validateUpdateFields({ customer: { [key]: value } })).toEqual(error);
+  });
+
+  it.each([['name', ' '], ['name', '　'], ['phone', '   ']])('%s が空白だけ（%p）なら拒否', (key, value) => {
+    const body = { ...baseValid(), customer: { ...baseValid().customer, [key]: value } };
+    expect(validateReservationBody(body, opts)).toEqual({ ok: false, error: `invalid_customer_${key}` });
+  });
+});
+
+describe('予約受付期間の境目（JST の日付が変わった直後・UTC ではまだ前日）', () => {
+  const now = new Date('2026-05-05T00:30:00+09:00');
+  const onDay = (roomId: string, daysAhead: number) => {
+    const d = new Date('2026-05-05T00:00:00Z');
+    d.setUTCDate(d.getUTCDate() + daysAhead);
+    const date = d.toISOString().slice(0, 10);
+    return validateReservationBody(
+      { ...baseValid(), roomIds: [roomId], slots: [`${roomId}|${date}|10`], startDate: date, endDate: date },
+      { validRoomIds: VALID_ROOMS, now },
+    );
+  };
+
+  it.each([['midori', 90], ['room_27', 365]])('%s は %i 日先まで可・その翌日は booking_too_far', (roomId, max) => {
+    expect(onDay(roomId, max)).toEqual({ ok: true });
+    expect(onDay(roomId, max + 1)).toMatchObject({ ok: false, error: 'booking_too_far' });
+  });
+
+  it('当日は可・前日は booking_in_past', () => {
+    expect(onDay('midori', 0)).toEqual({ ok: true });
+    expect(onDay('midori', -1)).toEqual({ ok: false, error: 'booking_in_past' });
+  });
+});
+
+describe('pricing.isStudent（みどりの学生区分）', () => {
+  const withPricing = (pricing: any) =>
+    validateReservationBody({ ...baseValid(), pricing }, { validRoomIds: VALID_ROOMS, now: FIXED_NOW });
+  it('真偽値・未指定・null は通す', () => {
+    for (const isStudent of [true, false, undefined, null]) expect(withPricing({ total: 1580, isStudent }).ok).toBe(true);
+  });
+  it('真偽値以外は拒否', () => {
+    for (const isStudent of ['true', 1, {}]) {
+      expect(withPricing({ total: 1580, isStudent })).toEqual({ ok: false, error: 'invalid_is_student' });
+    }
   });
 });

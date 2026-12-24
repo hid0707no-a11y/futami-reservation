@@ -1,3 +1,7 @@
+// ★実行済み・再実行禁止。消すと、いまの予約の区画と在庫が食い違う（functions/migrations/README.md）
+console.error('⛔ この移行は実行済みです。再実行すると今の予約の区画が壊れるため、何もせず終了します。');
+process.exit(1);
+
 const admin = require('firebase-admin');
 admin.initializeApp({ projectId: 'futami-yoyaku-492607' });
 const db = admin.firestore();

@@ -48,29 +48,37 @@ export async function isVerifiedStaffRequest(req: any): Promise<boolean> {
  *  - 失敗時は res に 401/403/429 を書込み済（呼出側は早期 return）
  *
  * 戻り値：true = 通過、false = 拒否（res 送信済）
+ *
+ * ★締め出し（失敗回数の 429）は、トークンの検証に落ちた要求にだけ掛ける。
+ *   失敗の回数は IP（要求側が書ける X-Forwarded-For の先頭）で数えるので、先に見ると
+ *   公園の IP を騙った失敗を10回送るだけで、正しくログインしている職員まで止められる。
  */
 export async function requireStaffAuth(req: any, res: any): Promise<boolean> {
-  if (!checkAuthFailRateLimit(req, res)) return false;
-
   const authHeader = req.headers?.authorization || '';
+  let decoded: any = null;
   if (authHeader.startsWith('Bearer ')) {
     try {
-      const decoded = await admin.auth().verifyIdToken(authHeader.slice(7));
-      if (decodedTokenHasStaffAccess(decoded)) {
-        req.auth = decoded;
-        return true;
-      }
-      // claim 無し → メールの先頭 2 文字＋ドメインのみログ（PII 最小化）
-      const emailMasked = decoded.email
-        ? decoded.email.replace(/^(.{2}).*?(@.+)$/, '$1***$2')
-        : null;
-      audit('auth.forbidden', { uid: decoded.uid, emailMasked }, req);
-      recordAuthFailure(req);
-      res.status(403).json({ error: 'forbidden_not_staff' });
-      return false;
+      decoded = await admin.auth().verifyIdToken(authHeader.slice(7));
     } catch (e) {
       // トークン無効 → 下の 401 に落とす
     }
+  }
+  if (decoded && decodedTokenHasStaffAccess(decoded)) {
+    req.auth = decoded;
+    return true;
+  }
+
+  if (!checkAuthFailRateLimit(req, res)) return false;
+
+  if (decoded) {
+    // claim 無し → メールの先頭 2 文字＋ドメインのみログ（PII 最小化）
+    const emailMasked = decoded.email
+      ? decoded.email.replace(/^(.{2}).*?(@.+)$/, '$1***$2')
+      : null;
+    audit('auth.forbidden', { uid: decoded.uid, emailMasked }, req);
+    recordAuthFailure(req);
+    res.status(403).json({ error: 'forbidden_not_staff' });
+    return false;
   }
 
   audit('auth.failed', { method: req.method, path: req.path }, req);

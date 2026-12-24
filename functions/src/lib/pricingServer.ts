@@ -16,7 +16,8 @@
 //    「サービス選択の事実申告」としてクライアント値を採用してよい（虚偽は窓口で対面確認される
 //    性質。isResident と同じ信頼モデル）。ただし金額はその事実からサーバが計算する。
 //  - 一部プランは料金に効く選択事実がペイロードに素で載っていない：
-//      * midori 各プランの「学生区分(isStudent)」
+//      * midori 各プランの「学生区分(isStudent)」（2026-12-23 から pricing.isStudent でも受ける。
+//        料金改定で画面とサーバの反映がずれた時間帯に、学生が一般料金で保存されるのを防ぐ）
 //      （lodge_stay の「シーツ枚数」も同じ扱いだったが、2026-08-25 要望②でシーツの貸出自体が
 //        廃止されたため snap ロジックごと撤去した。復元を残すと、旧キャッシュ画面や API 直叩きが
 //        申告した 340×n を今後も「正当価格」として受理し、提供しないサービスの代金が
@@ -456,8 +457,9 @@ export function computeServerPricing(
       sportGuestEstimate: validateSportGuestEstimate(declared, table.guestEstimateMax),
     };
   } else if (table.type === 'midori') {
-    // 学生区分(isStudent)はペイロードに素で載らない選択事実。正当価格集合 {一般, 学生}(＋サーバ計算の照明)
-    // に申告 total をスナップして復元（一致すれば学生、しなければ一般＝改ざん値は一般へ収束）。
+    // 学生区分は pricing.isStudent（真偽値・2026-12-23〜）を優先する。無い時（古い画面）は従来どおり、
+    // 正当価格集合 {一般, 学生}(＋サーバ計算の照明) に申告 total をスナップして復元する
+    // （一致すれば学生、しなければ一般＝改ざん値は一般へ収束）。
     const lightingHours = table.lightingPrice > 0
       ? clampInt(declared?.midori?.lightingHours, 0, table.lightingMaxHours) : 0;
     const lightingFee = table.lightingPrice * lightingHours;
@@ -465,8 +467,10 @@ export function computeServerPricing(
     const baseStudent = isResident ? table.studentResident : table.studentNonResident;
     const candidateStudent = baseStudent + lightingFee;
     const candidateNonStudent = baseNonStudent + lightingFee;
-    const total = (declaredTotal != null && declaredTotal === candidateStudent)
-      ? candidateStudent : candidateNonStudent;
+    const isStudent = typeof declared?.isStudent === 'boolean'
+      ? declared.isStudent
+      : declaredTotal != null && declaredTotal === candidateStudent;
+    const total = isStudent ? candidateStudent : candidateNonStudent;
     pricing = {
       ...emptyPricing(total),
       midori: table.lightingPrice > 0 ? { slot: 'eve', lightingHours, lightingFee } : null,

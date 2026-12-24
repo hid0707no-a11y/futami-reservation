@@ -22,28 +22,47 @@ import { setCors, checkOrigin } from '../lib/cors';
 import { checkRateLimit } from '../lib/rateLimit';
 import { requireStaffAuth } from '../lib/auth';
 import { audit as auditLog } from '../lib/logger';
-import { validateReservationBody } from '../lib/validation';
+import { partyPlanKind } from '../lib/format';
+import { sanitizeCustomer, validateReservationBody } from '../lib/validation';
 import { VALID_ROOM_IDS, FIRESTORE_TX_WRITE_LIMIT } from '../constants';
 import {
   businessCalendarFromData,
   findClosedDayInServiceDates,
   findClosedFacilitySlot,
 } from '../lib/businessDays';
-import { canonicalizeReservation, lodgeConflictGroups } from '../lib/reservationPlans';
+import { canonicalizeReservation, lodgeConflictGroups, lodgeConflictKeys } from '../lib/reservationPlans';
 import { isSaunaReservation } from '../lib/notifyRecipients';
 import { computeServerPricing } from '../lib/pricingServer';
 import { isSaunaVisit } from '../lib/saunaVisit';
-import { legacyTennisKeysForCanonicalSlots, alternateSaunaKeys } from '../lib/slotKeys';
-import { isTennisPayload } from './createReservation';
+import { legacyTennisKeysForCanonicalSlots, alternateSaunaKeys, slotOwnersFromDocs } from '../lib/slotKeys';
+import { isTennisPayload, logPricingMismatch } from './createReservation';
 
 /** 予約doc の update と audit_log の2件（slot 以外に必ず発生する書込み）。 */
 const REBOOK_FIXED_WRITES = 2;
+
+/**
+ * 画面に人数の入力欄があるプランか（宿泊とサウナだけ）。
+ * 無いプランでも画面は既定値の「1名」を必ず送ってくるので、そのまま保存すると元の人数が消える。
+ */
+function hasGuestInput(planId: string): boolean {
+  return ['stay', 'sauna'].includes(partyPlanKind(planId));
+}
 
 /** 画面へ返す 400 系（createReservation と同じコードはそのまま使い、画面側の分岐を増やさない）。 */
 const BAD_REQUEST_CODES = new Set([
   'closed_day', 'facility_closed', 'not_futami_day', 'futami_day_requires_shared_sauna',
   'invalid_status', 'rebook_not_supported', 'change_too_large', 'rebook_slot_owner_mismatch',
+  'reservation_changed',
 ]);
+
+/**
+ * 画面が変更を始めた時の控え（listReservations の updatedAt＝{_seconds,_nanoseconds}）が、今の予約と同じか。
+ * 形のおかしい控えは「違う」に倒す＝上書きするより、開き直してもらう方が安全。
+ */
+function isSameUpdatedAt(base: any, updatedAt: unknown): boolean {
+  return updatedAt instanceof admin.firestore.Timestamp
+    && base._seconds === updatedAt.seconds && base._nanoseconds === updatedAt.nanoseconds;
+}
 
 /** POST /rebookReservation { id, …createReservation と同じ予約内容 } */
 export const rebookReservation = onRequest(
@@ -81,7 +100,8 @@ export const rebookReservation = onRequest(
       }
       const canonical = canonicalResult.value;
       const { planId, roomIds, slots, startDate, endDate } = canonical;
-      const { customer, guests, note, guestCount } = body;
+      const { guests, note, guestCount } = body;
+      const customer = sanitizeCustomer(body.customer);
 
       const isTennis = canonical.kind === 'tennis' && isTennisPayload(roomIds);
       const isFutamiSauna = canonical.kind === 'futami_sauna';
@@ -115,13 +135,14 @@ export const rebookReservation = onRequest(
       const pricingResult = body.viaPublicForm === true
         ? computeServerPricing(canonical, {
           guests,
-          isResident: customer?.isMember === true,
+          isResident: customer.isMember === true,
           declaredPricing: body.pricing,
           guestCount,
         })
         : null;
       const serverPricing = pricingResult?.pricing ?? null;
       const pricingMismatch = pricingResult?.mismatch ?? null;
+      logPricingMismatch({ planId, startDate, reservationId: id, via: 'rebook' }, pricingMismatch);
 
       const newCollection = isTennis ? 'tennis_slots' : 'slots';
 
@@ -136,9 +157,18 @@ export const rebookReservation = onRequest(
         if (!resDoc.exists) throw { code: 'not_found' };
         const cur = resDoc.data() as any;
         if (cur.status !== 'confirmed') throw { code: 'invalid_status', detail: cur.status };
+        // お客様情報は画面の控えで丸ごと上書きする＝開いた後に直された分（メールの訂正など）を消さない。
+        // ★409 にしない（画面が 409 を「他の方が予約」と出す）。控えを送らない古い画面は従来どおり通す。
+        if (body.baseUpdatedAt != null && !isSameUpdatedAt(body.baseUpdatedAt, cur.updatedAt)) {
+          throw { code: 'reservation_changed' };
+        }
         const oldSlots: string[] = Array.isArray(cur.slots) ? cur.slots : [];
+        // 枠の記録が無いと「消す枠は0件」のまま成功し、元の枠が埋まったまま残る。
+        if (oldSlots.length === 0) {
+          throw { code: 'rebook_not_supported', detail: '枠の記録が無い予約のため、キャンセルして取り直してください' };
+        }
         // 旧キャンプ予約（2026-04-27以前・shared_slots 方式）は在庫の持ち方が違うので対象外。
-        if (cur.isCamp && oldSlots.length > 0 && oldSlots[0].startsWith('camp|')) {
+        if (cur.isCamp && oldSlots[0].startsWith('camp|')) {
           throw { code: 'rebook_not_supported', detail: '古い形式のキャンプ予約は、キャンセルして取り直してください' };
         }
         const oldCollection = cur.isTennis ? 'tennis_slots' : 'slots';
@@ -197,16 +227,10 @@ export const rebookReservation = onRequest(
 
         // 競合：他の予約が持っている slot だけを数える（自分の slot は「空く／持ち続ける」ので除く）。
         const takenByOther = (d: any) => d.exists && !own(d);
-        const lodgeTaken = new Map<string, boolean>(
-          lodgeKeys.map((key, i) => [key, takenByOther(lodgeDocs[i])]),
-        );
-        const lodgeConflicts = lodgeGroups
-          .filter(group => group.length > 0 && group.every(key => lodgeTaken.get(key)))
-          .flat();
         const conflicts = [
           ...newDocs.map((d, i) => (takenByOther(d) ? slots[i] : null)),
           ...altDocs.map((d, i) => (takenByOther(d) ? altKeys[i] : null)),
-          ...lodgeConflicts,
+          ...lodgeConflictKeys(lodgeGroups, slotOwnersFromDocs(lodgeKeys, lodgeDocs, takenByOther)),
         ].filter((x): x is string => x !== null);
         if (conflicts.length > 0) throw { code: 'slot_conflict', conflicts };
 
@@ -242,11 +266,13 @@ export const rebookReservation = onRequest(
           nights: cur.nights ?? 0, slotsCount: oldSlots.length,
         };
         const after = { planId, roomIds, startDate, endDate, nights, slotsCount: slots.length };
+        const newGuests = hasGuestInput(planId) ? guests ?? null : cur.guests ?? guests ?? null;
+        const newGuestCount: number | null = isFutamiSauna ? futamiSeats : isCamp ? roomIds.length : saunaSeats;
 
         tx.update(resRef, {
           planId, roomIds, slots, startDate, endDate, nights,
-          customer, guests: guests || null,
-          guestCount: isFutamiSauna ? futamiSeats : isCamp ? roomIds.length : saunaSeats !== null ? saunaSeats : del,
+          customer, guests: newGuests,
+          guestCount: newGuestCount ?? del,
           isTennis: isTennis ? true : del,
           isFutamiDay: isFutamiSauna ? true : del,
           isCamp: isCamp ? true : del,
@@ -265,13 +291,23 @@ export const rebookReservation = onRequest(
           at: now,
           actor: ((req as any).auth?.email) || 'unknown',
           action: 'rebook',
-          before,
-          after,
+          // 書き換える項目は前の値も残す（後から戻せるように）。
+          // ★undefined を書くと Firestore が例外を出すので、無い値は必ず null にする。
+          before: {
+            ...before,
+            customer: cur.customer ?? null, guests: cur.guests ?? null, guestCount: cur.guestCount ?? null,
+            note: cur.note ?? null, saunaVisit: cur.saunaVisit ?? null, pricingTotal: cur.pricing?.total ?? null,
+          },
+          after: {
+            ...after,
+            customer, guests: newGuests, guestCount: newGuestCount,
+            note: note || null, saunaVisit, pricingTotal: serverPricing?.total ?? null,
+          },
         });
 
         return {
           displayId: cur.displayId || ('F-' + id.substring(0, 6).toUpperCase()),
-          before, after,
+          before, after, // ★Cloud Logging へ渡す分。氏名・電話の入った audit_log の中身は返さない
         };
       });
 
@@ -280,6 +316,7 @@ export const rebookReservation = onRequest(
       }, req);
       res.status(200).json({
         reservationId: result.displayId, internalId: id, status: 'confirmed', changed: true,
+        total: serverPricing?.total ?? null,
         ...(isTennis ? { isTennis: true } : {}),
         ...(isFutamiSauna ? { isFutamiDay: true, seats: futamiSeats } : {}),
         ...(isCamp ? { isCamp: true, sites: roomIds.length } : {}),

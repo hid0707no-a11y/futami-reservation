@@ -82,3 +82,29 @@ describe('index.html が案内ブロックを組み込んでいる', () => {
     expect(occurrences).toBeLessThanOrEqual(2); // 表示テキスト + tel: リンク
   });
 });
+
+describe('職員モードの完了画面：確認メールの結果（2026-12-23）', () => {
+  const text = (mail: unknown, hasEmail = true): string => ClientContact.staffMailResultText(mail, hasEmail);
+  it('送れた時だけ「送りました」と書く（届いたとは書かない）', () => {
+    expect(text('sent')).toBe('お客様に予約確認メールを送りました。届かない時はお電話でご連絡ください。');
+    for (const mail of ['failed', 'skipped']) {
+      expect(text(mail)).toContain('確認メールは送れていません');
+      expect(text(mail)).toContain('予約は登録済み');
+    }
+  });
+  it('結果を返さない古いサーバでは断定しない', () => {
+    expect(text(undefined)).toBe('確認メールの送信手続きをしました。届かない時はお電話でご連絡ください。');
+  });
+  it('メールアドレスが無い時は、結果に関係なく「送っていません」', () => {
+    for (const mail of ['sent', 'skipped', undefined]) expect(text(mail, false)).toContain('メールアドレスが無いため');
+  });
+});
+
+describe('混雑・サーバ不調の時の案内（2026-12-23）', () => {
+  it('待つ秒数（分からなければ「少し」）と電話番号を出す', () => {
+    expect(ClientContact.busyMessage(37)).toContain('37秒ほど待ってから');
+    for (const none of [undefined, null, 0, 'x']) expect(ClientContact.busyMessage(none)).toContain('少し待ってから');
+    expect(ClientContact.busyMessage()).toContain(PARK_TEL);
+    expect(ClientContact.busyMessage()).toContain(PARK_TEL_HOURS);
+  });
+});

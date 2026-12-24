@@ -41,6 +41,7 @@ if (!admin.apps.length) {
 const db = admin.firestore();
 
 import { runStaffHealthCheck } from '../../src/services/healthMonitor';
+import { clearFirestore } from './helpers/clearFirestore';
 
 describe('healthMonitor integration (emulator)', () => {
   beforeEach(async () => {
@@ -50,12 +51,10 @@ describe('healthMonitor integration (emulator)', () => {
     (verifyDiscordConnection as jest.Mock).mockResolvedValue(undefined);
     (verifySmtpConnection as jest.Mock).mockResolvedValue(undefined);
     (sendMonitorAlert as jest.Mock).mockResolvedValue(undefined);
-    // 各テスト前に Firestore データをクリア（emulator API）
-    await fetch(
-      'http://127.0.0.1:8080/emulator/v1/projects/futami-yoyaku-492607/databases/(default)/documents',
-      { method: 'DELETE' }
-    ).catch(() => { /* emulator なら ok・無ければスキップ */ });
+    process.env.SAUNA_NOTIFY_EMAILS = 'sauna-a@example.com,sauna-b@example.com';
+    await clearFirestore(db);
   });
+  afterAll(() => { delete process.env.SAUNA_NOTIFY_EMAILS; });
 
   it('config/business_calendar が無い時は INFO ログ + 通知（中身検証）', async () => {
     // 直接の return は void だが、console.log が出力されることを確認
@@ -114,6 +113,50 @@ describe('healthMonitor integration (emulator)', () => {
     const auditCalls = logSpy.mock.calls.filter(c => typeof c[0] === 'string' && c[0].includes('monitor.staff_health'));
     const entry = JSON.parse(auditCalls[0][0]);
     expect(entry.checks.firestore_business_calendar).toBe(true);
+    logSpy.mockRestore();
+  }, 15000);
+
+  it('★祝日の表の期限のお知らせは、画面とサーバの両方を直すよう書く', async () => {
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => { /* noop */ });
+    // Date だけを進める（タイマーを止めると Firestore の通信が固まる）
+    jest.useFakeTimers({
+      now: new Date('2027-10-01T09:00:00+09:00'),
+      doNotFake: [
+        'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval',
+        'setImmediate', 'clearImmediate', 'nextTick', 'queueMicrotask', 'performance', 'hrtime',
+      ],
+    });
+    try {
+      await runStaffHealthCheck(db);
+    } finally {
+      jest.useRealTimers();
+      logSpy.mockRestore();
+    }
+    const line = (sendMonitorAlert as jest.Mock).mock.calls[0][1].split('\n').find((l: string) => l.includes('祝日'));
+    for (const word of ['index.html', 'functions/src/constants.ts', 'HOLIDAY_TABLE_END', 'HOLIDAY_WARN_FROM', 'デプロイ']) {
+      expect(line).toContain(word);
+    }
+  }, 15000);
+
+  it('★サウナ担当の通知先が0件なら知らせる。設定があれば黙り、宛先はどこにも出さない', async () => {
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => { /* noop */ });
+    const alertBody = () => (sendMonitorAlert as jest.Mock).mock.calls.map(c => c[1]).join('\n');
+    const checksOf = () => logSpy.mock.calls.map(c => c[0])
+      .filter(l => typeof l === 'string' && l.includes('monitor.staff_health')).map(l => JSON.parse(l)).pop();
+
+    await runStaffHealthCheck(db);
+    expect(checksOf().checks.sauna_notify_recipients).toBe(true);
+    expect(alertBody()).not.toContain('SAUNA_NOTIFY_EMAILS');
+    expect(alertBody() + JSON.stringify(logSpy.mock.calls)).not.toContain('sauna-a@example.com');
+
+    for (const value of [undefined, '', ' , ']) {
+      (sendMonitorAlert as jest.Mock).mockClear();
+      if (value === undefined) delete process.env.SAUNA_NOTIFY_EMAILS;
+      else process.env.SAUNA_NOTIFY_EMAILS = value;
+      await runStaffHealthCheck(db);
+      expect(checksOf().checks.sauna_notify_recipients).toBe(false);
+      expect(alertBody()).toContain('SAUNA_NOTIFY_EMAILS が 0件');
+    }
     logSpy.mockRestore();
   }, 15000);
 });

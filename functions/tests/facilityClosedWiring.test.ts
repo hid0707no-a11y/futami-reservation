@@ -4,13 +4,15 @@
 // すべて手書きの配列だった。手書きの slots は「本番で本当にその形が来るのか」を
 // 保証しない＝ライブラリが正しくても、呼び出し側が繋がっていなければ意味がない。
 //
-// このファイルが見るのは次の2点：
+// このファイルが見るのは次の3点：
 //   ① 実際に canonicalizeReservation が吐く canonical（slots / serviceDates）に対して
 //      チェックアウト日の扱いが期待どおりか
 //   ② フロント assets/js/availability.js の isPlanFacilityClosed が
 //      サーバ findClosedFacilitySlot と同じ答えを出すか（パリティ）
-//
-// ★★ 既知の未対応が1件あります。下の「createReservation の配線」を参照 ★★
+//   ③ 予約を作る・変える経路が、必ず serviceDates を渡しているか
+
+import * as fs from 'fs';
+import * as path from 'path';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const Availability = require('../../assets/js/availability.js');
@@ -180,31 +182,27 @@ describe('★本物の canonical で：終日停止はチェックアウト日�
 });
 
 // ─────────────────────────────────────────────
-// ③ ★★ 既知の未対応：createReservation がまだ serviceDates を渡していない ★★
+// ③ ハンドラの配線：serviceDates の渡し忘れ
 // ─────────────────────────────────────────────
 //
-// findClosedFacilitySlot は第3引数 serviceDates を受け取れるようになったが、
-// createReservation.ts の4箇所（224 / 239 / 355 / 445 行）は今も2引数で呼んでいる。
-// つまり ② で確認した修正は **予約作成の経路ではまだ効いていない**。
-//
-// 実害：room_27 を 9/20 だけ終日停止すると、9/18 から2泊して 9/20 に
-//       チェックアウトするだけの宿泊まで facility_closed で 400 になる。
-//
-// 直し方：createReservation.ts の4箇所を
-//     findClosedFacilitySlot(slots, txCal)
-//   → findClosedFacilitySlot(slots, txCal, canonical.serviceDates)
-//   に変える（1箇所目は businessCal）。
-//   直したら、このブロックの2件を ②「チェックアウト日は通る」側へ反転させること。
-describe('【既知の未対応】createReservation は2引数のまま＝チェックアウト日でも止まる', () => {
-  it('2引数呼び出し（＝createReservation の現状）はチェックアウト日の終日停止で止まってしまう', () => {
+// 渡し忘れても型では落ちず、終日停止の日に「チェックアウトするだけ」の宿泊まで 400 になる。
+describe('予約を作る・変える経路は、必ず serviceDates を渡す', () => {
+  it('渡し忘れの害：チェックアウト日の終日停止で止まってしまう', () => {
     const c = stay27TwoNights();
-    // ここが null になったら createReservation 側が直った合図。上のコメントに従って反転する。
     expect(findClosedFacilitySlot(c.slots, cal(['room_27|2026-09-20'])))
       .toBe('room_27|2026-09-20|0');
   });
 
-  it('changeCampSites 経路（reservation.ts）は3引数で呼べている＝こちらは修正済み', () => {
-    // reservation.ts:217-218 は serviceDatesFromRange(startDate, endDate) を渡している。
+  it.each([['createReservation', 4], ['rebookReservation', 1], ['reservation', 1]])(
+    '%s.ts の呼び出しは全部3引数', (file, count) => {
+      const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'handlers', `${file}.ts`), 'utf8');
+      const calls = Array.from(src.matchAll(/findClosedFacilitySlot\(([^;]*)\);/g)).map(m => m[1]);
+      expect(calls).toHaveLength(count as number);
+      for (const args of calls) expect(args).toMatch(/serviceDates/);
+    });
+
+  it('changeCampSites 経路（reservation.ts）は、保存済みの日付から同じ serviceDates を作れる', () => {
+    // reservation.ts は serviceDatesFromRange(startDate, endDate) を渡している。
     // 保存済みドキュメントしか無くても canonical と同じ serviceDates を復元できることを保証する。
     const c = stay27TwoNights();
     const restored = serviceDatesFromRange(c.startDate, c.endDate);
