@@ -374,6 +374,11 @@ describe('availability GET', () => {
     expect(r.body).toEqual({ error: 'invalid_date' });
   });
 
+  it('★枠が1万件を超えても落ちないよう、メモリの上限を 512MiB にしている', () => {
+    // 256MiB では続けて呼ばれるとメモリ不足で 500/503 になり、お客様の画面が「確認中」のままになった
+    expect((availability as any).__endpoint.availableMemoryMb).toBe(512);
+  });
+
   it('from / to なし・空文字は全件、指定すればその範囲（従来どおり）', async () => {
     await putSlot('room_27', '2027-01-09', 10, 'r1');
     await putSlot('room_27', '2027-01-20', 10, 'r2');

@@ -47,8 +47,11 @@ function parseDateQuery(value: unknown): string | null {
 }
 
 /** GET /availability?from=&to= — 占有スロット・shared_slots・tennis_slots を返す（公開） */
+// ★枠は1万件を超え、過ぎた日の分も残って増え続ける。256MiB では続けて呼ばれた時にメモリ不足で落ち、
+//   お客様の画面が「確認中」のままになっていた（2026-12-24・直近10日で約6%が 500/503）。
+//   上限を上げ、使う項目だけを読む（select）。項目を足す時は select にも足すこと。
 export const availability = onRequest(
-  { region: 'asia-northeast1', cors: false },
+  { region: 'asia-northeast1', cors: false, memory: '512MiB' },
   async (req, res) => {
     if (setCors(req, res)) return;
     if (!checkRateLimit(req, res, 'availability')) return;
@@ -63,7 +66,7 @@ export const availability = onRequest(
       let query: FirebaseFirestore.Query = db.collection('slots');
       if (from) query = query.where('date', '>=', from);
       if (to) query = query.where('date', '<=', to);
-      const snap = await query.get();
+      const snap = await query.select('reservationId').get();
       const occupiedSlots = snap.docs.map(d => d.id);
       // ロッジ連泊の中日は10〜15時の枠が在庫に無く、画面だけでは日帰りが「空き」に見える。
       // ★返すのは部屋と日付だけ。誰の予約か（予約ID）は公開の応答に載せない。
@@ -89,7 +92,7 @@ export const availability = onRequest(
       let tennisQuery: FirebaseFirestore.Query = db.collection('tennis_slots');
       if (from) tennisQuery = tennisQuery.where('date', '>=', from);
       if (to) tennisQuery = tennisQuery.where('date', '<=', to);
-      const tennisSnap = await tennisQuery.get();
+      const tennisSnap = await tennisQuery.select().get(); // 使うのは枠の名前（doc id）だけ
       const tennisSlotSet = new Set<string>();
       tennisSnap.docs.forEach(d => {
         const id = d.id;
